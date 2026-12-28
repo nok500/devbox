@@ -1,0 +1,227 @@
+# Isolated Agent Dev Containers (`devbox`)
+
+A reusable [Development Containers (`containers.dev`)](https://containers.dev/) setup for running local coding agent sessions safely isolated from your host OS.
+
+Every container boots with:
+
+- **OpenSSH client** (`ssh`, optional opt-in host `ssh-agent` forwarding)
+- **`curl`**, `git`, `ripgrep`, `fd`, `jq`, and standard build essentials
+- **Rex server auto-started on boot over Tailscale** via Rex's embedded `tsnet` node (zero root privileges, no `/dev/net/tun`, no `CAP_NET_ADMIN`)
+- **Tailscale CLI + `tailscaled`** installed and runnable in rootless userspace-networking mode
+- **`mise`** polyglot toolchain manager preloaded with Node.js (LTS), Python 3.12, Go, and Rust
+- **Coding agents pre-installed**: **`pi`** (`pi.dev`) and **`opencode`** (`opencode.ai`) ready out of the box, automatically inheriting your host's providers, OAuth logins, and MCP servers via read-only config sync on boot
+
+---
+
+## Repository Layout
+
+```text
+.
+├── .env.example                                   # Tailscale & image configuration template
+├── .github/
+│   └── workflows/
+│       └── build-base-image.yml                   # CI workflow building & publishing devbox-base:latest
+├── LICENSE                                        # MIT License
+├── base/
+│   ├── Dockerfile                                 # Reusable Debian Bookworm base image
+│   └── scripts/
+│       ├── boot-services.sh                       # postStartCommand: boots Rex over Tailscale
+│       ├── start-tailscaled.sh                    # Optional rootless userspace tailscaled helper
+│       └── rex-ts-status.sh                       # Inspect Rex + Tailscale URL/login status
+├── templates/
+│   └── default/
+│       └── .devcontainer/
+│           └── devcontainer.json                  # Standard containers.dev config
+└── bin/
+    └── devbox                                     # CLI launcher wrapping @devcontainers/cli
+```
+
+---
+
+## One-Time Setup
+
+### 1. Install `@devcontainers/cli` (recommended)
+
+`devbox` can fall back to `npx @devcontainers/cli`, but installing it makes container startup instant (no `sudo` required):
+
+```bash
+# Via mise (recommended):
+mise use -g npm:@devcontainers/cli
+
+# Or via npm into ~/.local:
+npm install -g --prefix ~/.local @devcontainers/cli
+```
+
+### 2. Clone the repo and add `devbox` to your `PATH`
+
+```bash
+git clone https://github.com/nok500/devbox.git
+cd devbox
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/bin/devbox" ~/.local/bin/devbox
+```
+
+### 3. Configure Tailscale Auth Key
+
+In the [Tailscale Admin Console](https://login.tailscale.com/admin/settings/keys):
+
+1. Ensure **MagicDNS** and **HTTPS Certificates** are enabled under **DNS** (Rex's Tailscale listener uses Tailscale TLS certs).
+2. Generate an **Auth Key** with:
+   - **Reusable**: enabled (so you can spin up multiple dev containers with one key)
+   - **Ephemeral**: enabled (recommended — nodes automatically disappear from your tailnet when containers stop)
+   - **Tags** (optional, e.g. `tag:devbox`): restrict what dev containers can reach via Tailscale ACLs
+3. Copy `.env.example` to `.env` in the repo root and add your key:
+
+```bash
+cp .env.example .env
+# Edit .env and set REX_TS_AUTHKEY (and REX_TAILSCALE_TAGS if using a tagged key)
+```
+
+> **Note:** If you leave `REX_TS_AUTHKEY` blank, Rex still starts with `--tailscale` and prints an interactive sign-in URL (`devbox status` or `rex server tailscale login`).
+
+### 4. Build (or Pull) the Base Image
+
+```bash
+devbox doctor
+devbox build
+```
+
+Alternatively, pull the prebuilt image published by GitHub Actions to GHCR:
+
+```bash
+docker pull ghcr.io/nok500/devbox-base:latest
+docker tag ghcr.io/nok500/devbox-base:latest devbox-base:latest
+```
+
+(Or set `DEVBOX_IMAGE=ghcr.io/nok500/devbox-base:latest` in `.env`.)
+
+To customize pre-installed `mise` toolchains (or build a minimal image without them):
+
+```bash
+# Minimal (just ssh, curl, git, rex, tailscale, mise binary):
+devbox build --tools ""
+
+# Custom set:
+devbox build --tools "node@lts python@3.12"
+```
+
+---
+
+## Daily Usage
+
+### Spin up a dev container for any project
+
+No `.devcontainer/` folder is required in the target repo — `devbox up` applies the default template automatically, names the container `devbox-<project-name>`, and prints the Tailscale name and URL once the container is ready:
+
+```bash
+devbox up ~/path/to/my-project
+```
+
+Common options:
+
+```bash
+# Custom container & Tailscale name -> devbox-agent-1 (defaults to devbox-<project-name>)
+devbox up ~/path/to/my-project --name agent-1
+
+# Opt-in host SSH agent forwarding (disabled by default for safety)
+devbox up ~/path/to/my-project --ssh-agent
+
+# Also boot rootless userspace tailscaled for the standalone `tailscale` CLI
+devbox up ~/path/to/my-project --tailscaled
+
+# Opt out of syncing host Pi & OpenCode configs (synced read-only by default)
+devbox up ~/path/to/my-project --no-sync-agent-configs
+
+# Recreate the container cleanly
+devbox up ~/path/to/my-project --rebuild
+```
+
+### Connect via Rex over Tailscale
+
+`devbox up` automatically waits for Tailscale enrollment and prints the Tailscale name and HTTPS URL directly in the CLI. You can also inspect it any time with:
+
+```bash
+devbox status ~/path/to/my-project
+```
+
+Then connect from your host (or Rex mobile/desktop app) over Tailscale:
+
+```bash
+rex -S https://devbox-my-project.<your-tailnet>.ts.net ls
+rex -S https://devbox-my-project.<your-tailnet>.ts.net new
+```
+
+Inside the container, every fresh Rex session/pane automatically lands in `/workspaces/<project>` (with `~/workspace` symlinked there too), and `pi` / `opencode` are ready right away (already preconfigured from your host configs):
+
+```bash
+pi
+opencode
+```
+
+---
+
+## Inheriting Host Pi & OpenCode Configs (Read-Only Sync)
+
+By default (`SYNC_AGENT_CONFIGS=true`), `devbox up` mounts your existing host agent config directories **read-only** into `/run/devbox-host-config/` and [boot-services.sh](base/scripts/boot-services.sh) copies them into the container on boot:
+
+| Host directory (mounted `:ro`) | Copied into container | Notes |
+| --- | --- | --- |
+| `~/.pi/agent` (`PI_AGENT_DIR`) | `~/.pi/agent` | Copies `models.json`, `mcp.json`, `settings.json`, `auth.json`, extensions, skills; excludes `sessions/`, `logs/`, `cache/` |
+| `~/.config/opencode` (`OPENCODE_CONFIG_DIR`) | `~/.config/opencode` | Copies `opencode.json(c)`, agents, commands, skills |
+| `~/.local/share/opencode` (`OPENCODE_DATA_DIR`) | `~/.local/share/opencode` | Copies `auth.json` and `mcp-auth.json` only (excludes session DBs and logs) |
+
+- **No duplicate configs**: Edit providers or MCPs on your host once, and restarting a devbox (`devbox stop && devbox up`) picks up the changes without rebuilding the Docker image.
+- **Host files stay protected**: The host directories are mounted strictly read-only, so an agent inside the container cannot alter or delete your host configs.
+- **Env-var API keys / MCP tokens**: If your host `opencode.json`, `models.json`, or `mcp.json` references environment variables (e.g. `{env:ANTHROPIC_API_KEY}` or `$GITHUB_TOKEN`), list those variable names in `DEVBOX_PASSTHROUGH_ENV` in `.env` and `devbox up` will forward them into both Rex sessions and `devbox shell`.
+- **Opting out**: Pass `--no-sync-agent-configs` to `devbox up` or set `SYNC_AGENT_CONFIGS=false` in `.env`.
+
+### Local shell, logs, and lifecycle
+
+```bash
+devbox shell ~/path/to/my-project         # Open bash inside the container (or --name <name>)
+devbox exec ~/path/to/my-project -- git status
+devbox logs ~/path/to/my-project -f       # Follow Rex server logs (or --name <name>)
+devbox ls                                 # List all devbox containers
+devbox stop ~/path/to/my-project          # Gracefully stop Rex + container (or --name <name>)
+devbox rm ~/path/to/my-project            # Stop and delete the container (or --name <name>)
+```
+
+### Optional: Per-project `.devcontainer/devcontainer.json`
+
+If a project needs custom ports, mounts, or VS Code extensions, scaffold a local `containers.dev` config into it:
+
+```bash
+devbox init ~/path/to/my-project
+```
+
+`devbox up` (and VS Code / JetBrains Dev Containers) will automatically pick up `<project>/.devcontainer/devcontainer.json`.
+
+---
+
+## Using the Standalone `tailscale` CLI Inside a Container
+
+Rex uses its own embedded `tsnet` node and does not depend on `tailscaled`. If you also want to use the `tailscale` CLI (`tailscale status`, `tailscale ssh`, `tailscale ping`, etc.) inside a running container without elevating container privileges:
+
+- Start on demand inside the container:
+  ```bash
+  start-tailscaled.sh
+  tailscale up
+  ```
+- Or auto-start on boot with `devbox up --tailscaled` (or `ENABLE_TAILSCALED=true` in `.env`).
+- Outbound proxy for tools inside the container: `ALL_PROXY=socks5://127.0.0.1:1055` or `HTTP_PROXY=http://127.0.0.1:1055`.
+
+---
+
+## Host Isolation & Security Model
+
+- **Unprivileged container**: Runs as non-root user `dev` (matching your host UID/GID) with no `--privileged`, no `CAP_NET_ADMIN`, no `/dev/net/tun`, and no Docker socket mounted.
+- **Scoped filesystem**: Only the target project folder is bind-mounted read-write into `/workspaces/<project>`. Your host `$HOME` and `~/.ssh` are never mounted; when `SYNC_AGENT_CONFIGS=true`, only Pi & OpenCode config directories are mounted strictly **read-only** and copied locally on boot.
+- **Opt-in SSH agent**: Host `SSH_AUTH_SOCK` is not forwarded unless you explicitly pass `--ssh-agent` (or set `FORWARD_SSH_AGENT=true`).
+- **Auth key scrubbing**: `REX_TS_AUTHKEY` is passed only to the boot hook, written to a `0600` temp file in `$XDG_RUNTIME_DIR`, immediately `unset` before Rex starts (so agent shells never see it in `env`), and deleted once Rex enrolls.
+- **Network containment (recommended)**: Tag your auth key (e.g. `tag:devbox`) and use Tailscale ACLs so dev containers can accept connections from your personal devices without being able to initiate connections to your private machines.
+
+---
+
+## License
+
+[MIT](LICENSE)

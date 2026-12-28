@@ -1,0 +1,980 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# devbox - Lightweight CLI wrapper around @devcontainers/cli for isolated
+# agent dev containers with ssh, curl, mise toolchains, Tailscale, and Rex server.
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+DEFAULT_TEMPLATE="${REPO_ROOT}/templates/default/.devcontainer/devcontainer.json"
+
+log()  { printf '[devbox] %s\n' "$*"; }
+warn() { printf '[devbox] WARNING: %s\n' "$*" >&2; }
+die()  { printf '[devbox] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Usage: devbox <command> [options]
+
+Commands:
+  build [options]                Build the reusable base image (devbox-base:latest)
+    --no-cache                   Build without Docker layer cache
+    --tools "<specs>"            Override MISE_DEFAULT_TOOLS (use "" for minimal)
+    --image <name:tag>           Override image tag (default: devbox-base:latest)
+
+  init [dir] [--force]           Copy default .devcontainer/devcontainer.json into [dir]
+
+  up [dir] [options]             Start (or create) an isolated dev container for [dir]
+    --name, --hostname <name>    Container & Tailscale name: devbox-<name> (default: devbox-<project-name>)
+    --ssh-agent                  Forward host $SSH_AUTH_SOCK into the container
+    --tailscaled                 Also start rootless userspace tailscaled on boot
+    --sync-agent-configs         Sync host Pi & OpenCode configs read-only on boot (default)
+    --no-sync-agent-configs      Do not mount or sync host Pi & OpenCode configs
+    --rebuild                    Recreate the container from scratch
+    --no-auto-build              Fail instead of auto-building missing base image
+
+  shell [dir] [--name <name>]    Open an interactive bash shell in the container
+  exec [dir] -- <cmd...>         Run a command inside the container
+  status [dir] [--name <name>]   Show Rex server & Tailscale status inside the container
+  logs [dir] [--name <name>] [-f|--follow]  Show Rex server logs inside the container
+  stop [dir] [--name <name>]     Gracefully stop Rex and the dev container
+  rm [dir] [--name <name>]       Stop and remove the dev container
+  ls                             List all devbox-managed containers
+  doctor                         Check Docker, devcontainer CLI, .env, and base image
+
+Examples:
+  devbox doctor
+  devbox build
+  devbox up ~/projects/my-app
+  devbox up ~/projects/my-app --name myapp --ssh-agent
+  devbox status ~/projects/my-app
+  devbox shell --name myapp
+  devbox stop ~/projects/my-app
+EOF
+}
+
+load_env_file() {
+    local env_file="$1"
+    if [[ -f "$env_file" ]]; then
+        set -a
+        # shellcheck disable=SC1090
+        source "$env_file"
+        set +a
+    fi
+}
+
+load_config() {
+    local workspace="${1:-}"
+    load_env_file "${REPO_ROOT}/.env"
+    if [[ -n "$workspace" && -f "${workspace}/.env.devbox" ]]; then
+        load_env_file "${workspace}/.env.devbox"
+    fi
+    DEVBOX_IMAGE="${DEVBOX_IMAGE:-devbox-base:latest}"
+    MISE_DEFAULT_TOOLS="${MISE_DEFAULT_TOOLS-node@lts python@3.12 go@latest rust@stable}"
+    FORWARD_SSH_AGENT="${FORWARD_SSH_AGENT:-false}"
+    ENABLE_TAILSCALED="${ENABLE_TAILSCALED:-false}"
+    SYNC_AGENT_CONFIGS="${SYNC_AGENT_CONFIGS:-true}"
+    PI_AGENT_DIR="${PI_AGENT_DIR:-${HOME}/.pi/agent}"
+    OPENCODE_CONFIG_DIR="${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/opencode}"
+    OPENCODE_DATA_DIR="${OPENCODE_DATA_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/opencode}"
+    DEVBOX_PASSTHROUGH_ENV="${DEVBOX_PASSTHROUGH_ENV:-}"
+}
+
+resolve_workspace() {
+    local dir="${1:-$PWD}"
+    [[ -d "$dir" ]] || die "Workspace directory does not exist: $dir"
+    (cd "$dir" && pwd -P)
+}
+
+sanitize_hostname() {
+    local raw="$1"
+    local clean
+    clean="$(printf '%s' "$raw" \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//; s/-{2,}/-/g' \
+        | cut -c1-63)"
+    clean="${clean%-}"
+    printf '%s' "${clean:-devbox}"
+}
+
+format_devbox_name() {
+    local raw="$1"
+    local clean
+    clean="$(sanitize_hostname "$raw")"
+    if [[ "$clean" == devbox-* ]]; then
+        printf '%s' "$clean"
+    else
+        sanitize_hostname "devbox-${clean}"
+    fi
+}
+
+find_devcontainer_cli() {
+    if command -v devcontainer >/dev/null 2>&1; then
+        DEVCONTAINER_CMD=(devcontainer)
+    elif command -v npx >/dev/null 2>&1; then
+        warn "'devcontainer' CLI not found on PATH; falling back to 'npx @devcontainers/cli'."
+        warn "Tip: install globally for faster startup: npm install -g @devcontainers/cli"
+        DEVCONTAINER_CMD=(npx --yes @devcontainers/cli)
+    else
+        die "Neither 'devcontainer' nor 'npx' was found. Install Node.js and run: npm install -g @devcontainers/cli"
+    fi
+}
+
+find_container_id() {
+    local workspace="$1"
+    local running_only="${2:-false}"
+    local name_filter="${3:-}"
+    local ps_flags=()
+    if [[ "$running_only" != "true" ]]; then
+        ps_flags+=(-a)
+    fi
+    local cid=""
+    if [[ -n "$name_filter" ]]; then
+        local container_name
+        container_name="$(format_devbox_name "$name_filter")"
+        cid="$(docker ps "${ps_flags[@]}" --filter "name=^/${container_name}$" --format '{{.ID}}' | head -n 1)"
+        printf '%s' "$cid"
+        return 0
+    fi
+    cid="$(docker ps "${ps_flags[@]}" --filter "label=devbox.workspace=${workspace}" --format '{{.ID}}' | head -n 1)"
+    if [[ -z "$cid" ]]; then
+        cid="$(docker ps "${ps_flags[@]}" --filter "label=devcontainer.local_folder=${workspace}" --format '{{.ID}}' | head -n 1)"
+    fi
+    printf '%s' "$cid"
+}
+
+project_devcontainer_path() {
+    local workspace="$1"
+    if [[ -f "${workspace}/.devcontainer/devcontainer.json" ]]; then
+        printf '%s' "${workspace}/.devcontainer/devcontainer.json"
+    elif [[ -f "${workspace}/.devcontainer.json" ]]; then
+        printf '%s' "${workspace}/.devcontainer.json"
+    fi
+}
+
+project_has_devcontainer() {
+    local workspace="$1"
+    [[ -n "$(project_devcontainer_path "$workspace")" ]]
+}
+
+# Build a temporary strict-JSON devcontainer config combining a base config
+# with the container name and dynamic Docker mount strings (including kernel-enforced `readonly` mounts).
+build_runtime_config() {
+    local base_config="$1"
+    local out_file="$2"
+    local container_name="$3"
+    shift 3
+
+    python3 - "$base_config" "$out_file" "$DEVBOX_IMAGE" "$DEFAULT_TEMPLATE" "$container_name" "$@" <<'PY'
+import json
+import os
+import re
+import sys
+
+base_config = sys.argv[1]
+out_file = sys.argv[2]
+devbox_image = sys.argv[3]
+default_template = sys.argv[4]
+container_name = sys.argv[5]
+extra_mounts = sys.argv[6:]
+
+with open(base_config, "r", encoding="utf-8") as f:
+    raw = f.read()
+
+# Strip JSONC comments outside string literals
+def strip_jsonc(text):
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+            elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+                i += 2
+                while i < n and text[i] != "\n":
+                    i += 1
+            elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+                i += 2
+                while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                    i += 1
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+    cleaned = "".join(out)
+    # Remove trailing commas before } or ]
+    return re.sub(r",(\s*[}\]])", r"\1", cleaned)
+
+data = json.loads(strip_jsonc(raw))
+
+# Preserve relative build paths if the base config came from a project repo
+cfg_dir = os.path.dirname(os.path.abspath(base_config))
+if isinstance(data.get("build"), dict):
+    for key in ("dockerfile", "context"):
+        val = data["build"].get(key)
+        if isinstance(val, str) and not os.path.isabs(val):
+            data["build"][key] = os.path.normpath(os.path.join(cfg_dir, val))
+if isinstance(data.get("dockerFile"), str) and not os.path.isabs(data["dockerFile"]):
+    data["dockerFile"] = os.path.normpath(os.path.join(cfg_dir, data["dockerFile"]))
+if isinstance(data.get("context"), str) and not os.path.isabs(data["context"]):
+    data["context"] = os.path.normpath(os.path.join(cfg_dir, data["context"]))
+
+# Allow DEVBOX_IMAGE override when using the default template
+if os.path.abspath(base_config) == os.path.abspath(default_template) and devbox_image:
+    data["image"] = devbox_image
+
+# Assign deterministic Docker container name (devbox-<project-name> or devbox-<custom>)
+run_args = list(data.get("runArgs", []))
+filtered_run_args = []
+skip_next = False
+for arg in run_args:
+    if skip_next:
+        skip_next = False
+        continue
+    if arg == "--name":
+        skip_next = True
+        continue
+    if isinstance(arg, str) and arg.startswith("--name="):
+        continue
+    filtered_run_args.append(arg)
+if container_name:
+    filtered_run_args.extend(["--name", container_name])
+data["runArgs"] = filtered_run_args
+
+if extra_mounts:
+    mounts = list(data.get("mounts", []))
+    mounts.extend(extra_mounts)
+    data["mounts"] = mounts
+
+with open(out_file, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+}
+
+# Wait briefly for Rex's embedded Tailscale node to publish its name and URL, then print them.
+wait_and_print_tailscale_info() {
+    local cid="$1"
+    local container_name="$2"
+    local fallback_hostname="$3"
+    local wait_seconds="${4:-30}"
+
+    local status_json=""
+    local parsed=""
+    local ts_state="" ts_hostname="" ts_dns="" ts_url="" ts_auth_url=""
+
+    local i
+    for ((i = 0; i <= wait_seconds; i++)); do
+        status_json="$(docker exec -u dev -e XDG_RUNTIME_DIR=/tmp/runtime-dev "$cid" \
+            rex --autostart=false server status --json 2>/dev/null || true)"
+
+        if [[ -n "$status_json" ]]; then
+            parsed="$(python3 - "$status_json" <<'PY'
+import json
+import sys
+
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(0)
+
+ts = data.get("tailscale") or {}
+fields = [
+    ts.get("state") or "",
+    ts.get("hostname") or "",
+    (ts.get("dns_name") or "").rstrip("."),
+    ts.get("url") or "",
+    ts.get("auth_url") or "",
+]
+for val in fields:
+    print(str(val).replace("\n", " "))
+PY
+)"
+            if [[ -n "$parsed" ]]; then
+                {
+                    IFS= read -r ts_state
+                    IFS= read -r ts_hostname
+                    IFS= read -r ts_dns
+                    IFS= read -r ts_url
+                    IFS= read -r ts_auth_url
+                } <<< "$parsed"
+
+                if [[ -n "$ts_url" ]]; then
+                    break
+                fi
+                if [[ "$ts_state" == "needs_login" && -n "$ts_auth_url" ]]; then
+                    break
+                fi
+                if [[ "$ts_state" == "needs_machine_approval" || "$ts_state" == "disabled" || "$ts_state" == "failed" ]]; then
+                    break
+                fi
+                if [[ "$ts_state" == "running" && -n "$ts_dns" && $i -ge 8 ]]; then
+                    break
+                fi
+            fi
+        fi
+
+        if [[ $i -lt $wait_seconds ]]; then
+            sleep 1
+        fi
+    done
+
+    local display_name="${ts_hostname:-$fallback_hostname}"
+    if [[ -n "$ts_dns" && "$ts_dns" != "$display_name" ]]; then
+        display_name="${display_name} (${ts_dns})"
+    fi
+
+    local display_url="$ts_url"
+    if [[ -z "$display_url" && -n "$ts_dns" ]]; then
+        display_url="https://${ts_dns}"
+    fi
+
+    echo ""
+    log "Dev container is up and running:"
+    printf '  Container:      %s\n' "$container_name"
+    printf '  Tailscale Name: %s\n' "$display_name"
+    if [[ -n "$display_url" ]]; then
+        printf '  Tailscale URL:  %s\n' "$display_url"
+        printf '  Connect:        rex -S %s\n' "$display_url"
+    elif [[ "$ts_state" == "needs_login" ]]; then
+        printf '  Tailscale URL:  (sign-in required)\n'
+        [[ -n "$ts_auth_url" ]] && printf '  Login URL:      %s\n' "$ts_auth_url"
+    elif [[ "$ts_state" == "needs_machine_approval" ]]; then
+        printf '  Tailscale URL:  (pending admin approval in Tailscale Admin Console)\n'
+    elif [[ -n "$ts_state" ]]; then
+        printf '  Tailscale URL:  (pending, state: %s — run '\''devbox status --name %s'\'' to check)\n' "$ts_state" "$container_name"
+    else
+        printf '  Tailscale URL:  (unavailable — run '\''devbox logs --name %s'\'' to inspect)\n' "$container_name"
+    fi
+}
+
+cmd_build() {
+    load_config
+    local no_cache=false
+    local tools_override=""
+    local tools_set=false
+    local image="$DEVBOX_IMAGE"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-cache) no_cache=true; shift ;;
+            --tools)
+                [[ $# -ge 2 ]] || die "--tools requires a value"
+                tools_override="$2"
+                tools_set=true
+                shift 2
+                ;;
+            --image)
+                [[ $# -ge 2 ]] || die "--image requires a value"
+                image="$2"
+                shift 2
+                ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "Unknown option for build: $1" ;;
+        esac
+    done
+
+    local tools="$MISE_DEFAULT_TOOLS"
+    if [[ "$tools_set" == "true" ]]; then
+        tools="$tools_override"
+    fi
+
+    local build_args=(
+        build
+        -t "$image"
+        --build-arg "USER_UID=$(id -u)"
+        --build-arg "USER_GID=$(id -g)"
+        --build-arg "MISE_DEFAULT_TOOLS=${tools}"
+    )
+    if [[ "$no_cache" == "true" ]]; then
+        build_args+=(--no-cache)
+    fi
+    build_args+=("${REPO_ROOT}/base")
+
+    log "Building base image '${image}' (UID=$(id -u), GID=$(id -g))..."
+    if [[ -n "$tools" ]]; then
+        log "Pre-installing mise toolchains: ${tools}"
+    else
+        log "Building minimal image without pre-installed mise toolchains"
+    fi
+    docker "${build_args[@]}"
+    log "Built '${image}' successfully."
+}
+
+cmd_init() {
+    local target_dir="$PWD"
+    local force=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --force) force=true; shift ;;
+            -h|--help) usage; exit 0 ;;
+            -*) die "Unknown option for init: $1" ;;
+            *) target_dir="$1"; shift ;;
+        esac
+    done
+
+    local workspace
+    workspace="$(resolve_workspace "$target_dir")"
+    local dest="${workspace}/.devcontainer/devcontainer.json"
+
+    if [[ -f "$dest" && "$force" != "true" ]]; then
+        die "${dest} already exists (pass --force to overwrite)."
+    fi
+
+    mkdir -p "${workspace}/.devcontainer"
+    cp "$DEFAULT_TEMPLATE" "$dest"
+    log "Created ${dest}"
+}
+
+cmd_up() {
+    local target_dir=""
+    local hostname_override=""
+    local forward_ssh=""
+    local enable_tailscaled=""
+    local sync_agents=""
+    local rebuild=false
+    local auto_build=true
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --name|--hostname)
+                [[ $# -ge 2 ]] || die "$1 requires a value"
+                hostname_override="$2"
+                shift 2
+                ;;
+            --ssh-agent) forward_ssh="true"; shift ;;
+            --no-ssh-agent) forward_ssh="false"; shift ;;
+            --tailscaled) enable_tailscaled="true"; shift ;;
+            --sync-agent-configs) sync_agents="true"; shift ;;
+            --no-sync-agent-configs) sync_agents="false"; shift ;;
+            --rebuild) rebuild=true; shift ;;
+            --no-auto-build) auto_build=false; shift ;;
+            -h|--help) usage; exit 0 ;;
+            -*) die "Unknown option for up: $1" ;;
+            *)
+                if [[ -z "$target_dir" ]]; then
+                    target_dir="$1"
+                else
+                    die "Unexpected argument for up: $1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    local workspace
+    workspace="$(resolve_workspace "${target_dir:-$PWD}")"
+    load_config "$workspace"
+    find_devcontainer_cli
+
+    local base_name
+    base_name="$(basename "$workspace")"
+
+    local container_name
+    if [[ -n "$hostname_override" ]]; then
+        container_name="$(format_devbox_name "$hostname_override")"
+    else
+        container_name="$(format_devbox_name "$base_name")"
+    fi
+
+    local ts_hostname
+    if [[ -n "$hostname_override" ]]; then
+        ts_hostname="$container_name"
+    elif [[ -n "${REX_TAILSCALE_HOSTNAME:-}" ]]; then
+        ts_hostname="$(sanitize_hostname "$REX_TAILSCALE_HOSTNAME")"
+    else
+        ts_hostname="$container_name"
+    fi
+
+    # Detect container name collisions before calling devcontainer CLI
+    local existing_by_name=""
+    existing_by_name="$(docker ps -a --filter "name=^/${container_name}$" --format '{{.ID}}' | head -n 1)"
+    if [[ -n "$existing_by_name" ]]; then
+        local existing_ws existing_hn
+        existing_ws="$(docker inspect --format '{{ index .Config.Labels "devbox.workspace" }}' "$existing_by_name" 2>/dev/null || true)"
+        existing_hn="$(docker inspect --format '{{ index .Config.Labels "devbox.hostname" }}' "$existing_by_name" 2>/dev/null || true)"
+        if [[ "$existing_ws" != "$workspace" ]]; then
+            die "Container name '${container_name}' is already in use${existing_ws:+ (workspace: ${existing_ws})}. Pass --name <custom> or remove it first."
+        elif [[ "$rebuild" == "true" ]]; then
+            docker exec -u dev "$existing_by_name" rex --autostart=false server stop >/dev/null 2>&1 || true
+            docker rm -f "$existing_by_name" >/dev/null 2>&1 || true
+        elif [[ -n "$existing_hn" && "$existing_hn" != "$ts_hostname" ]]; then
+            die "Container '${container_name}' already exists with Tailscale hostname '${existing_hn}'. Pass --rebuild to recreate it."
+        fi
+    fi
+
+    local use_ssh_agent="${forward_ssh:-$FORWARD_SSH_AGENT}"
+    local use_tailscaled="${enable_tailscaled:-$ENABLE_TAILSCALED}"
+    local use_sync_agents="${sync_agents:-$SYNC_AGENT_CONFIGS}"
+
+    local up_args=(
+        up
+        --workspace-folder "$workspace"
+        --id-label "devbox.managed=true"
+        --id-label "devbox.workspace=${workspace}"
+        --id-label "devbox.name=${container_name}"
+        --id-label "devbox.hostname=${ts_hostname}"
+    )
+
+    local base_config
+    base_config="$(project_devcontainer_path "$workspace")"
+    if [[ -z "$base_config" ]]; then
+        if ! docker image inspect "$DEVBOX_IMAGE" >/dev/null 2>&1; then
+            if [[ "$auto_build" == "true" ]]; then
+                log "Base image '${DEVBOX_IMAGE}' not found locally. Building it now..."
+                cmd_build --image "$DEVBOX_IMAGE"
+            else
+                die "Base image '${DEVBOX_IMAGE}' not found. Run 'devbox build' first."
+            fi
+        fi
+        base_config="$DEFAULT_TEMPLATE"
+        log "Using default devbox template for ${workspace}"
+    else
+        log "Using project devcontainer config (${base_config})"
+    fi
+
+    if [[ "$rebuild" == "true" ]]; then
+        up_args+=(--remove-existing-container)
+    fi
+
+    up_args+=(
+        --remote-env "DEVBOX_NAME=${base_name}"
+        --remote-env "DEVBOX_WORKSPACE_FOLDER=/workspaces/${base_name}"
+        --remote-env "REX_TAILSCALE_HOSTNAME=${ts_hostname}"
+        --remote-env "ENABLE_TAILSCALED=${use_tailscaled}"
+    )
+
+    [[ -n "${REX_TAILSCALE_TAGS:-}" ]] && up_args+=(--remote-env "REX_TAILSCALE_TAGS=${REX_TAILSCALE_TAGS}")
+    [[ -n "${REX_TAILSCALE_CONTROL_URL:-}" ]] && up_args+=(--remote-env "REX_TAILSCALE_CONTROL_URL=${REX_TAILSCALE_CONTROL_URL}")
+    [[ -n "${REX_TAILSCALE_ALLOW_TAILNET_MEMBERS:-}" ]] && up_args+=(--remote-env "REX_TAILSCALE_ALLOW_TAILNET_MEMBERS=${REX_TAILSCALE_ALLOW_TAILNET_MEMBERS}")
+
+    # Pass auth keys only for `devcontainer up` (consumed and unset by boot-services.sh)
+    local rex_key="${REX_TS_AUTHKEY:-${TS_AUTHKEY:-}}"
+    if [[ -n "$rex_key" ]]; then
+        up_args+=(--remote-env "REX_TS_AUTHKEY=${rex_key}")
+    else
+        warn "REX_TS_AUTHKEY is not set (check ${REPO_ROOT}/.env). Rex will require interactive Tailscale login."
+    fi
+
+    if [[ "$use_tailscaled" == "true" && -n "${TAILSCALED_AUTHKEY:-}" ]]; then
+        up_args+=(--remote-env "TAILSCALED_AUTHKEY=${TAILSCALED_AUTHKEY}")
+    fi
+
+    # Collect dynamic mounts into a temporary override config because
+    # @devcontainers/cli's --mount flag does not accept `,readonly`, whereas
+    # devcontainer.json's `mounts` array supports full Docker mount syntax.
+    local extra_mounts=()
+
+    if [[ "$use_ssh_agent" == "true" ]]; then
+        if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
+            log "Forwarding host SSH agent (${SSH_AUTH_SOCK}) into container"
+            extra_mounts+=("source=${SSH_AUTH_SOCK},target=/tmp/ssh-agent.sock,type=bind")
+            up_args+=(--remote-env "SSH_AUTH_SOCK=/tmp/ssh-agent.sock")
+        else
+            warn "--ssh-agent enabled, but host SSH_AUTH_SOCK is unset or not a socket; skipping."
+        fi
+    fi
+
+    # Mount host Pi & OpenCode configs strictly read-only; boot-services.sh copies
+    # them into the container's local home (excluding session history/logs).
+    if [[ "$use_sync_agents" == "true" ]]; then
+        if [[ -d "$PI_AGENT_DIR" ]]; then
+            log "Mounting host Pi config read-only (${PI_AGENT_DIR})"
+            extra_mounts+=("source=${PI_AGENT_DIR},target=/run/devbox-host-config/pi,type=bind,readonly")
+        fi
+        if [[ -d "$OPENCODE_CONFIG_DIR" ]]; then
+            log "Mounting host OpenCode config read-only (${OPENCODE_CONFIG_DIR})"
+            extra_mounts+=("source=${OPENCODE_CONFIG_DIR},target=/run/devbox-host-config/opencode-config,type=bind,readonly")
+        fi
+        if [[ -d "$OPENCODE_DATA_DIR" ]]; then
+            log "Mounting host OpenCode auth dir read-only (${OPENCODE_DATA_DIR})"
+            extra_mounts+=("source=${OPENCODE_DATA_DIR},target=/run/devbox-host-config/opencode-data,type=bind,readonly")
+        fi
+    fi
+
+    # Forward explicitly whitelisted provider / MCP env vars from host or .env
+    if [[ -n "${DEVBOX_PASSTHROUGH_ENV:-}" ]]; then
+        local forwarded_names=()
+        local normalized_env="${DEVBOX_PASSTHROUGH_ENV//,/ }"
+        local var
+        for var in $normalized_env; do
+            [[ "$var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+            case "$var" in
+                REX_TS_AUTHKEY|TS_AUTHKEY|TAILSCALED_AUTHKEY) continue ;;
+            esac
+            if [[ -n "${!var+x}" ]]; then
+                up_args+=(--remote-env "${var}=${!var}")
+                forwarded_names+=("$var")
+            fi
+        done
+        if [[ ${#forwarded_names[@]} -gt 0 ]]; then
+            local joined_names
+            joined_names="$(IFS=','; printf '%s' "${forwarded_names[*]}")"
+            log "Forwarding whitelisted env vars: ${joined_names}"
+            up_args+=(--remote-env "DEVBOX_PASSTHROUGH_ENV_NAMES=${joined_names}")
+        fi
+    fi
+
+    local tmp_config
+    tmp_config="$(mktemp /tmp/devbox-config.XXXXXX.json)"
+    trap 'rm -f "${tmp_config:-}"' RETURN
+    build_runtime_config "$base_config" "$tmp_config" "$container_name" "${extra_mounts[@]}"
+    up_args+=(--override-config "$tmp_config")
+
+    log "Starting dev container '${container_name}' for '${workspace}' (Tailscale node: ${ts_hostname})..."
+    "${DEVCONTAINER_CMD[@]}" "${up_args[@]}"
+
+    local cid=""
+    cid="$(find_container_id "$workspace" true "$container_name")"
+    [[ -n "$cid" ]] || cid="$(find_container_id "$workspace" true)"
+
+    if [[ -n "$cid" ]]; then
+        log "Waiting for Tailscale address..."
+        wait_and_print_tailscale_info "$cid" "$container_name" "$ts_hostname" 30
+    else
+        warn "Container started, but could not locate it to read Tailscale status."
+    fi
+}
+
+cmd_exec() {
+    local target_dir="$PWD"
+    local cmd=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --)
+                shift
+                cmd=("$@")
+                break
+                ;;
+            -h|--help) usage; exit 0 ;;
+            *)
+                if [[ -d "$1" && ${#cmd[@]} -eq 0 ]]; then
+                    target_dir="$1"
+                    shift
+                else
+                    cmd=("$@")
+                    break
+                fi
+                ;;
+        esac
+    done
+
+    [[ ${#cmd[@]} -gt 0 ]] || die "No command specified. Example: devbox exec [dir] -- bash"
+
+    local workspace
+    workspace="$(resolve_workspace "$target_dir")"
+    find_devcontainer_cli
+
+    local exec_args=(exec --workspace-folder "$workspace" --id-label "devbox.workspace=${workspace}")
+    if ! project_has_devcontainer "$workspace"; then
+        exec_args+=(--override-config "$DEFAULT_TEMPLATE")
+    fi
+
+    "${DEVCONTAINER_CMD[@]}" "${exec_args[@]}" "${cmd[@]}"
+}
+
+cmd_shell() {
+    local target_dir=""
+    local name_filter=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --name|--hostname)
+                [[ $# -ge 2 ]] || die "$1 requires a value"
+                name_filter="$2"
+                shift 2
+                ;;
+            -h|--help) usage; exit 0 ;;
+            -*) die "Unknown option for shell: $1" ;;
+            *) target_dir="$1"; shift ;;
+        esac
+    done
+
+    local workspace=""
+    if [[ -z "$name_filter" || -n "$target_dir" ]]; then
+        workspace="$(resolve_workspace "${target_dir:-$PWD}")"
+    fi
+
+    local cid
+    cid="$(find_container_id "$workspace" true "$name_filter")"
+    if [[ -n "$cid" ]]; then
+        local container_ws
+        container_ws="$(docker inspect --format '{{ index .Config.Labels "devbox.workspace" }}' "$cid" 2>/dev/null || true)"
+        local workdir="/workspaces"
+        if [[ -n "$container_ws" ]]; then
+            workdir="/workspaces/$(basename "$container_ws")"
+        elif [[ -n "$workspace" ]]; then
+            workdir="/workspaces/$(basename "$workspace")"
+        fi
+        docker exec -it -u dev -w "$workdir" "$cid" bash -l
+    else
+        if [[ -n "$name_filter" ]]; then
+            die "No running dev container found with name '$(format_devbox_name "$name_filter")'."
+        else
+            die "No running dev container found for ${workspace}. Start one with: devbox up ${workspace}"
+        fi
+    fi
+}
+
+cmd_status() {
+    local target_dir=""
+    local name_filter=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --name|--hostname)
+                [[ $# -ge 2 ]] || die "$1 requires a value"
+                name_filter="$2"
+                shift 2
+                ;;
+            -h|--help) usage; exit 0 ;;
+            -*) die "Unknown option for status: $1" ;;
+            *) target_dir="$1"; shift ;;
+        esac
+    done
+
+    local workspace=""
+    if [[ -z "$name_filter" || -n "$target_dir" ]]; then
+        workspace="$(resolve_workspace "${target_dir:-$PWD}")"
+    fi
+
+    local cid
+    cid="$(find_container_id "$workspace" false "$name_filter")"
+    if [[ -z "$cid" ]]; then
+        if [[ -n "$name_filter" ]]; then
+            die "No dev container found with name '$(format_devbox_name "$name_filter")'."
+        else
+            die "No dev container found for ${workspace}. Start one with: devbox up ${workspace}"
+        fi
+    fi
+
+    local cname chost
+    cname="$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's#^/##')"
+    chost="$(docker inspect --format '{{ index .Config.Labels "devbox.hostname" }}' "$cid" 2>/dev/null || true)"
+    wait_and_print_tailscale_info "$cid" "${cname:-$cid}" "${chost:-$cname}" 0
+    echo ""
+    docker exec -u dev "$cid" /usr/local/bin/rex-ts-status.sh
+}
+
+cmd_logs() {
+    local target_dir=""
+    local name_filter=""
+    local follow=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --name|--hostname)
+                [[ $# -ge 2 ]] || die "$1 requires a value"
+                name_filter="$2"
+                shift 2
+                ;;
+            -f|--follow) follow=true; shift ;;
+            -h|--help) usage; exit 0 ;;
+            -*) die "Unknown option for logs: $1" ;;
+            *) target_dir="$1"; shift ;;
+        esac
+    done
+
+    local workspace=""
+    if [[ -z "$name_filter" || -n "$target_dir" ]]; then
+        workspace="$(resolve_workspace "${target_dir:-$PWD}")"
+    fi
+
+    local cid
+    cid="$(find_container_id "$workspace" false "$name_filter")"
+    if [[ -z "$cid" ]]; then
+        if [[ -n "$name_filter" ]]; then
+            die "No dev container found with name '$(format_devbox_name "$name_filter")'."
+        else
+            die "No dev container found for ${workspace}"
+        fi
+    fi
+
+    if [[ "$follow" == "true" ]]; then
+        docker exec -u dev "$cid" rex --autostart=false server logs --follow
+    else
+        docker exec -u dev "$cid" rex --autostart=false server logs -n 100
+    fi
+}
+
+cmd_stop() {
+    local target_dir=""
+    local name_filter=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --name|--hostname)
+                [[ $# -ge 2 ]] || die "$1 requires a value"
+                name_filter="$2"
+                shift 2
+                ;;
+            -h|--help) usage; exit 0 ;;
+            -*) die "Unknown option for stop: $1" ;;
+            *) target_dir="$1"; shift ;;
+        esac
+    done
+
+    local workspace=""
+    if [[ -z "$name_filter" || -n "$target_dir" ]]; then
+        workspace="$(resolve_workspace "${target_dir:-$PWD}")"
+    fi
+
+    local cid
+    cid="$(find_container_id "$workspace" false "$name_filter")"
+    if [[ -z "$cid" ]]; then
+        if [[ -n "$name_filter" ]]; then
+            die "No dev container found with name '$(format_devbox_name "$name_filter")'."
+        else
+            die "No dev container found for ${workspace}"
+        fi
+    fi
+
+    log "Stopping Rex server inside container ${cid}..."
+    docker exec -u dev "$cid" rex --autostart=false server stop >/dev/null 2>&1 || true
+    log "Stopping container ${cid}..."
+    docker stop "$cid" >/dev/null
+    log "Stopped."
+}
+
+cmd_rm() {
+    local target_dir=""
+    local name_filter=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --name|--hostname)
+                [[ $# -ge 2 ]] || die "$1 requires a value"
+                name_filter="$2"
+                shift 2
+                ;;
+            -h|--help) usage; exit 0 ;;
+            -*) die "Unknown option for rm: $1" ;;
+            *) target_dir="$1"; shift ;;
+        esac
+    done
+
+    local workspace=""
+    if [[ -z "$name_filter" || -n "$target_dir" ]]; then
+        workspace="$(resolve_workspace "${target_dir:-$PWD}")"
+    fi
+
+    local cid
+    cid="$(find_container_id "$workspace" false "$name_filter")"
+    if [[ -z "$cid" ]]; then
+        if [[ -n "$name_filter" ]]; then
+            die "No dev container found with name '$(format_devbox_name "$name_filter")'."
+        else
+            die "No dev container found for ${workspace}"
+        fi
+    fi
+
+    log "Stopping Rex server inside container ${cid}..."
+    docker exec -u dev "$cid" rex --autostart=false server stop >/dev/null 2>&1 || true
+    log "Removing container ${cid}..."
+    docker rm -f "$cid" >/dev/null
+    log "Removed."
+}
+
+cmd_ls() {
+    docker ps -a \
+        --filter "label=devbox.managed=true" \
+        --format 'table {{.Names}}\t{{.ID}}\t{{.Status}}\t{{.Label "devbox.hostname"}}\t{{.Label "devbox.workspace"}}'
+}
+
+cmd_doctor() {
+    load_config
+    echo "=== DevBox Doctor ==="
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        echo "[ok] docker daemon reachable ($(docker version --format '{{.Server.Version}}'))"
+    else
+        echo "[!!] docker daemon not reachable (ensure docker is running and your user is in the docker group)"
+    fi
+
+    if command -v devcontainer >/dev/null 2>&1; then
+        echo "[ok] devcontainer CLI installed ($(devcontainer --version))"
+    elif command -v npx >/dev/null 2>&1; then
+        echo "[warn] devcontainer CLI not globally installed (will use npx fallback)."
+        echo "       Recommended: npm install -g @devcontainers/cli"
+    else
+        echo "[!!] Neither devcontainer CLI nor npx found. Install Node.js and run: npm install -g @devcontainers/cli"
+    fi
+
+    if [[ -f "${REPO_ROOT}/.env" ]]; then
+        if [[ -n "${REX_TS_AUTHKEY:-${TS_AUTHKEY:-}}" ]]; then
+            echo "[ok] ${REPO_ROOT}/.env present with REX_TS_AUTHKEY configured"
+        else
+            echo "[warn] ${REPO_ROOT}/.env present, but REX_TS_AUTHKEY is empty (interactive Tailscale login will be used)"
+        fi
+    else
+        echo "[warn] ${REPO_ROOT}/.env not found. Copy from ${REPO_ROOT}/.env.example"
+    fi
+
+    if command -v docker >/dev/null 2>&1 && docker image inspect "$DEVBOX_IMAGE" >/dev/null 2>&1; then
+        echo "[ok] Base image '${DEVBOX_IMAGE}' exists locally"
+    else
+        echo "[warn] Base image '${DEVBOX_IMAGE}' not built yet. Run: devbox build"
+    fi
+
+    if command -v rex >/dev/null 2>&1; then
+        echo "[ok] Host rex CLI installed ($(rex version | head -n 1))"
+    else
+        echo "[info] Host rex CLI not installed (optional if connecting from another device)"
+    fi
+
+    if [[ "$SYNC_AGENT_CONFIGS" == "true" ]]; then
+        [[ -d "$PI_AGENT_DIR" ]] \
+            && echo "[ok] Host Pi config found (${PI_AGENT_DIR}) -> will sync read-only on boot" \
+            || echo "[info] Host Pi config not found (${PI_AGENT_DIR})"
+        [[ -d "$OPENCODE_CONFIG_DIR" ]] \
+            && echo "[ok] Host OpenCode config found (${OPENCODE_CONFIG_DIR}) -> will sync read-only on boot" \
+            || echo "[info] Host OpenCode config not found (${OPENCODE_CONFIG_DIR})"
+        [[ -d "$OPENCODE_DATA_DIR" ]] \
+            && echo "[ok] Host OpenCode auth dir found (${OPENCODE_DATA_DIR}) -> will sync auth.json read-only on boot" \
+            || echo "[info] Host OpenCode auth dir not found (${OPENCODE_DATA_DIR})"
+    else
+        echo "[info] Host agent config sync disabled (SYNC_AGENT_CONFIGS=false)"
+    fi
+}
+
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        exit 0
+    fi
+
+    local subcmd="$1"
+    shift
+    case "$subcmd" in
+        build)  cmd_build "$@" ;;
+        init)   cmd_init "$@" ;;
+        up)     cmd_up "$@" ;;
+        shell)  cmd_shell "$@" ;;
+        exec)   cmd_exec "$@" ;;
+        status) cmd_status "$@" ;;
+        logs)   cmd_logs "$@" ;;
+        stop)   cmd_stop "$@" ;;
+        rm)     cmd_rm "$@" ;;
+        ls)     cmd_ls "$@" ;;
+        doctor) cmd_doctor "$@" ;;
+        -h|--help|help) usage ;;
+        *) die "Unknown command: $subcmd (run 'devbox --help')" ;;
+    esac
+}
+
+main "$@"

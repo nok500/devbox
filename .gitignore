@@ -1,0 +1,7 @@
+.env
+.env.local
+.env.devbox
+.env.*.local
+*.authkey
+*.key
+.DS_Store
