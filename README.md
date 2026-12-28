@@ -189,7 +189,7 @@ By default (`SYNC_AGENT_CONFIGS=true`), `devbox up` mounts your existing host ag
 devbox shell ~/path/to/my-project         # Open bash inside the container (or --name <name>)
 devbox exec ~/path/to/my-project -- git status
 devbox logs ~/path/to/my-project -f       # Follow Rex server logs (or --name <name>)
-devbox ls                                 # List all devbox containers
+devbox ls                                 # List running devbox containers (-a includes stopped)
 devbox stop ~/path/to/my-project          # Gracefully stop Rex + container (or --name <name>)
 devbox rm ~/path/to/my-project            # Stop and delete the container (or --name <name>)
 ```

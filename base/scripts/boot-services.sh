@@ -231,9 +231,10 @@ else
     if [[ -n "$tmp_key_file" && -f "$tmp_key_file" ]]; then
         nohup bash -c '
             key_file="$1"
+            jq_filter="$2"
             for _ in $(seq 1 45); do
                 if rex --autostart=false server status --json 2>/dev/null \
-                    | jq -e '.tailscale.state == "running" or ((.tailscale.dns_name // "") != "")' >/dev/null 2>&1; then
+                    | jq -e "$jq_filter" >/dev/null 2>&1; then
                     sleep 2
                     break
                 fi
@@ -243,7 +244,7 @@ else
                 : > "$key_file"
                 rm -f "$key_file"
             fi
-        ' _ "$tmp_key_file" >/dev/null 2>&1 </dev/null &
+        ' _ "$tmp_key_file" '.tailscale.state == "running" or ((.tailscale.dns_name // "") != "")' >/dev/null 2>&1 </dev/null &
     fi
 
     # Give tsnet a moment to initialize, then report status

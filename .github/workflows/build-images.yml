@@ -108,6 +108,9 @@ jobs:
             test -x /usr/local/bin/boot-services.sh
             test -x /usr/local/bin/start-tailscaled.sh
             test -x /usr/local/bin/rex-ts-status.sh
+            bash -n /usr/local/bin/boot-services.sh
+            bash -n /usr/local/bin/start-tailscaled.sh
+            bash -n /usr/local/bin/rex-ts-status.sh
             test -d /etc/devbox/boot.d
             echo "Base smoke test passed."
           '

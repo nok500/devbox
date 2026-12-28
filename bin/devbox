@@ -46,7 +46,7 @@ Commands:
   logs [dir] [--name <name>] [-f|--follow]  Show Rex server logs inside the container
   stop [dir] [--name <name>]     Gracefully stop Rex and the dev container
   rm [dir] [--name <name>]       Stop and remove the dev container
-  ls                             List all devbox-managed containers
+  ls [-a|--all]                  List running devbox containers (-a includes stopped)
   doctor                         Check Docker, devcontainer CLI, .env, and base image
 
 Examples:
@@ -152,6 +152,19 @@ find_container_id() {
     printf '%s' "$cid"
 }
 
+find_sole_running_container_id() {
+    local ids=()
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && ids+=("$line")
+    done < <(docker ps -q --filter "label=devbox.managed=true" 2>/dev/null || true)
+    if [[ ${#ids[@]} -eq 1 ]]; then
+        printf '%s' "${ids[0]}"
+        return 0
+    fi
+    return 1
+}
+
 project_devcontainer_path() {
     local workspace="$1"
     if [[ -f "${workspace}/.devcontainer/devcontainer.json" ]]; then
@@ -172,11 +185,13 @@ build_runtime_config() {
     local base_config="$1"
     local out_file="$2"
     local container_name="$3"
-    local image_name="$4"
-    local force_image_override="$5"
-    shift 5
+    local ts_hostname="$4"
+    local enable_tailscaled="$5"
+    local image_name="$6"
+    local force_image_override="$7"
+    shift 7
 
-    python3 - "$base_config" "$out_file" "$image_name" "$force_image_override" "$DEFAULT_TEMPLATE" "$container_name" "$@" <<'PY'
+    python3 - "$base_config" "$out_file" "$image_name" "$force_image_override" "$DEFAULT_TEMPLATE" "$container_name" "$ts_hostname" "$enable_tailscaled" "$@" <<'PY'
 import json
 import os
 import re
@@ -188,7 +203,9 @@ image_name = sys.argv[3]
 force_image_override = sys.argv[4] == "true"
 default_template = sys.argv[5]
 container_name = sys.argv[6]
-extra_mounts = sys.argv[7:]
+ts_hostname = sys.argv[7]
+enable_tailscaled = sys.argv[8]
+extra_mounts = sys.argv[9:]
 
 with open(base_config, "r", encoding="utf-8") as f:
     raw = f.read()
@@ -275,6 +292,15 @@ if extra_mounts:
     mounts = list(data.get("mounts", []))
     mounts.extend(extra_mounts)
     data["mounts"] = mounts
+
+# Ensure resolved Tailscale hostname and tailscaled flag in remoteEnv are not
+# overwritten by empty ${localEnv:...} placeholders in devcontainer.json.
+remote_env = dict(data.get("remoteEnv") or {})
+if ts_hostname:
+    remote_env["REX_TAILSCALE_HOSTNAME"] = ts_hostname
+if enable_tailscaled:
+    remote_env["ENABLE_TAILSCALED"] = enable_tailscaled
+data["remoteEnv"] = remote_env
 
 with open(out_file, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
@@ -368,7 +394,7 @@ wait_and_print_tailscale_info() {
             rex --autostart=false server status --json 2>/dev/null || true)"
 
         if [[ -n "$status_json" ]]; then
-            parsed="$(python3 - "$status_json" <<'PY'
+            parsed="$(python3 - "$status_json" <<'PY' || true
 import json
 import sys
 
@@ -390,12 +416,13 @@ for val in fields:
 PY
 )"
             if [[ -n "$parsed" ]]; then
+                ts_state="" ts_hostname="" ts_dns="" ts_url="" ts_auth_url=""
                 {
-                    IFS= read -r ts_state
-                    IFS= read -r ts_hostname
-                    IFS= read -r ts_dns
-                    IFS= read -r ts_url
-                    IFS= read -r ts_auth_url
+                    IFS= read -r ts_state || true
+                    IFS= read -r ts_hostname || true
+                    IFS= read -r ts_dns || true
+                    IFS= read -r ts_url || true
+                    IFS= read -r ts_auth_url || true
                 } <<< "$parsed"
 
                 if [[ -n "$ts_url" ]]; then
@@ -437,7 +464,9 @@ PY
         printf '  Connect:        rex -S %s\n' "$display_url"
     elif [[ "$ts_state" == "needs_login" ]]; then
         printf '  Tailscale URL:  (sign-in required)\n'
-        [[ -n "$ts_auth_url" ]] && printf '  Login URL:      %s\n' "$ts_auth_url"
+        if [[ -n "$ts_auth_url" ]]; then
+            printf '  Login URL:      %s\n' "$ts_auth_url"
+        fi
     elif [[ "$ts_state" == "needs_machine_approval" ]]; then
         printf '  Tailscale URL:  (pending admin approval in Tailscale Admin Console)\n'
     elif [[ -n "$ts_state" ]]; then
@@ -808,11 +837,13 @@ cmd_up() {
     local tmp_config
     tmp_config="$(mktemp /tmp/devbox-config.XXXXXX.json)"
     trap 'rm -f "${tmp_config:-}"' RETURN
-    build_runtime_config "$base_config" "$tmp_config" "$container_name" "$effective_image" "$force_image_override" "${extra_mounts[@]}"
+    build_runtime_config "$base_config" "$tmp_config" "$container_name" "$ts_hostname" "$use_tailscaled" "$effective_image" "$force_image_override" "${extra_mounts[@]}"
     up_args+=(--override-config "$tmp_config")
 
     log "Starting dev container '${container_name}' for '${workspace}' (Tailscale node: ${ts_hostname})..."
-    "${DEVCONTAINER_CMD[@]}" "${up_args[@]}"
+    REX_TAILSCALE_HOSTNAME="$ts_hostname" \
+    ENABLE_TAILSCALED="$use_tailscaled" \
+        "${DEVCONTAINER_CMD[@]}" "${up_args[@]}"
 
     local cid=""
     cid="$(find_container_id "$workspace" true "$container_name")"
@@ -893,6 +924,9 @@ cmd_shell() {
 
     local cid
     cid="$(find_container_id "$workspace" true "$name_filter")"
+    if [[ -z "$cid" && -z "$name_filter" && -z "$target_dir" ]]; then
+        cid="$(find_sole_running_container_id || true)"
+    fi
     if [[ -n "$cid" ]]; then
         local container_ws
         container_ws="$(docker inspect --format '{{ index .Config.Labels "devbox.workspace" }}' "$cid" 2>/dev/null || true)"
@@ -907,7 +941,7 @@ cmd_shell() {
         if [[ -n "$name_filter" ]]; then
             die "No running dev container found with name '$(format_devbox_name "$name_filter")'."
         else
-            die "No running dev container found for ${workspace}. Start one with: devbox up ${workspace}"
+            die "No running dev container found for ${workspace}. Run 'devbox ls' or start one with: devbox up ${workspace}"
         fi
     fi
 }
@@ -941,11 +975,14 @@ cmd_status() {
 
     local cid
     cid="$(find_container_id "$workspace" false "$name_filter")"
+    if [[ -z "$cid" && -z "$name_filter" && -z "$target_dir" ]]; then
+        cid="$(find_sole_running_container_id || true)"
+    fi
     if [[ -z "$cid" ]]; then
         if [[ -n "$name_filter" ]]; then
             die "No dev container found with name '$(format_devbox_name "$name_filter")'."
         else
-            die "No dev container found for ${workspace}. Start one with: devbox up ${workspace}"
+            die "No dev container found for ${workspace}. Run 'devbox ls' or pass --name <name>."
         fi
     fi
 
@@ -988,11 +1025,14 @@ cmd_logs() {
 
     local cid
     cid="$(find_container_id "$workspace" false "$name_filter")"
+    if [[ -z "$cid" && -z "$name_filter" && -z "$target_dir" ]]; then
+        cid="$(find_sole_running_container_id || true)"
+    fi
     if [[ -z "$cid" ]]; then
         if [[ -n "$name_filter" ]]; then
             die "No dev container found with name '$(format_devbox_name "$name_filter")'."
         else
-            die "No dev container found for ${workspace}"
+            die "No dev container found for ${workspace}. Run 'devbox ls' or pass --name <name>."
         fi
     fi
 
@@ -1032,11 +1072,14 @@ cmd_stop() {
 
     local cid
     cid="$(find_container_id "$workspace" false "$name_filter")"
+    if [[ -z "$cid" && -z "$name_filter" && -z "$target_dir" ]]; then
+        cid="$(find_sole_running_container_id || true)"
+    fi
     if [[ -z "$cid" ]]; then
         if [[ -n "$name_filter" ]]; then
             die "No dev container found with name '$(format_devbox_name "$name_filter")'."
         else
-            die "No dev container found for ${workspace}"
+            die "No dev container found for ${workspace}. Run 'devbox ls' or pass --name <name>."
         fi
     fi
 
@@ -1076,11 +1119,14 @@ cmd_rm() {
 
     local cid
     cid="$(find_container_id "$workspace" false "$name_filter")"
+    if [[ -z "$cid" && -z "$name_filter" && -z "$target_dir" ]]; then
+        cid="$(find_sole_running_container_id || true)"
+    fi
     if [[ -z "$cid" ]]; then
         if [[ -n "$name_filter" ]]; then
             die "No dev container found with name '$(format_devbox_name "$name_filter")'."
         else
-            die "No dev container found for ${workspace}"
+            die "No dev container found for ${workspace}. Run 'devbox ls' or pass --name <name>."
         fi
     fi
 
@@ -1092,7 +1138,21 @@ cmd_rm() {
 }
 
 cmd_ls() {
-    docker ps -a \
+    local show_all=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a|--all) show_all=true; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "Unknown option for ls: $1" ;;
+        esac
+    done
+
+    local ps_args=()
+    if [[ "$show_all" == "true" ]]; then
+        ps_args+=(-a)
+    fi
+
+    docker ps "${ps_args[@]}" \
         --filter "label=devbox.managed=true" \
         --format 'table {{.Names}}\t{{.ID}}\t{{.Status}}\t{{.Label "devbox.hostname"}}\t{{.Label "devbox.workspace"}}'
 }
