@@ -20,18 +20,25 @@ Every container boots with:
 ├── .env.example                                   # Tailscale & image configuration template
 ├── .github/
 │   └── workflows/
-│       └── build-base-image.yml                   # CI workflow building & publishing devbox-base:latest
+│       └── build-images.yml                       # CI workflow building & publishing base + all templates
 ├── LICENSE                                        # MIT License
 ├── base/
-│   ├── Dockerfile                                 # Reusable Debian Bookworm base image
+│   ├── Dockerfile                                 # Reusable Debian Bookworm base image (devbox-base)
 │   └── scripts/
-│       ├── boot-services.sh                       # postStartCommand: boots Rex over Tailscale
+│       ├── boot-services.sh                       # postStartCommand: syncs configs, runs boot.d hooks, starts Rex
 │       ├── start-tailscaled.sh                    # Optional rootless userspace tailscaled helper
 │       └── rex-ts-status.sh                       # Inspect Rex + Tailscale URL/login status
 ├── templates/
-│   └── default/
+│   ├── default/
+│   │   └── .devcontainer/
+│   │       └── devcontainer.json                  # Standard containers.dev config (devbox-base)
+│   └── rea/
+│       ├── Dockerfile                             # Base + REA (morluto/rea) & Linux RE tools (devbox-rea)
+│       ├── scripts/
+│       │   └── 10-rea-setup.sh                    # Boot hook registering REA into OpenCode & Pi
+│       ├── smoke-test.sh                          # CI verification test for devbox-rea
 │       └── .devcontainer/
-│           └── devcontainer.json                  # Standard containers.dev config
+│           └── devcontainer.json                  # Standard containers.dev config (devbox-rea)
 └── bin/
     └── devbox                                     # CLI launcher wrapping @devcontainers/cli
 ```
@@ -115,8 +122,8 @@ devbox up ~/path/to/my-project
 Common options:
 
 ```bash
-# Pull/use a specific image (shorthand devbox-base:latest pulls from GHCR if not local)
-devbox up ~/path/to/my-project --image=devbox-base:latest
+# Pull/use a template image from GHCR (e.g. devbox-rea:latest with morluto/rea)
+devbox up ~/path/to/my-project --image=devbox-rea:latest
 
 # Refresh the latest image from GHCR before starting
 devbox up ~/path/to/my-project --pull
@@ -193,9 +200,41 @@ If a project needs custom ports, mounts, or VS Code extensions, scaffold a local
 
 ```bash
 devbox init ~/path/to/my-project
+# Or initialize from a specific template (e.g. rea):
+devbox init ~/path/to/my-project --template rea
 ```
 
 `devbox up` (and VS Code / JetBrains Dev Containers) will automatically pick up `<project>/.devcontainer/devcontainer.json`.
+
+---
+
+## Templates & Adding New Images
+
+Templates live under `templates/<name>/` and build on top of `devbox-base`:
+
+| Image | Template | Contents |
+| --- | --- | --- |
+| `ghcr.io/nok500/devbox-base:latest` | `default` | Base image (`ssh`, `curl`, `git`, `mise`, `rex`, `tailscale`, `pi`, `opencode`) |
+| `ghcr.io/nok500/devbox-rea:latest` | `rea` | Base + [REA (`morluto/rea`)](https://github.com/morluto/rea) pre-registered for OpenCode & Pi, plus `gdb`, `binutils`, `file`, `strace`, `patchelf`, `xxd` |
+
+Run any template directly (shorthand `devbox-<name>:latest` automatically pulls `ghcr.io/nok500/devbox-<name>:latest` if not cached locally):
+
+```bash
+devbox up /path/to/project --image=devbox-rea:latest
+```
+
+### Adding a new template
+
+1. Create `templates/<name>/Dockerfile` starting with:
+   ```dockerfile
+   ARG BASE_IMAGE=ghcr.io/nok500/devbox-base:latest
+   FROM ${BASE_IMAGE}
+   ```
+2. Optionally add:
+   - Boot hooks installed to `/etc/devbox/boot.d/*.sh` (executed automatically by `boot-services.sh` after host Pi/OpenCode configs are synced)
+   - `templates/<name>/smoke-test.sh` (run automatically in CI)
+   - `templates/<name>/.devcontainer/devcontainer.json` (for `devbox init --template <name>`)
+3. Push to `main` — [build-images.yml](.github/workflows/build-images.yml) automatically discovers every `templates/*/Dockerfile`, builds it on top of the latest `devbox-base`, runs smoke tests, and publishes `ghcr.io/<owner>/devbox-<name>:latest`.
 
 ---
 

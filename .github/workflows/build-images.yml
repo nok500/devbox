@@ -1,0 +1,250 @@
+name: Build Images
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "base/**"
+      - "templates/**"
+      - ".github/workflows/build-images.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "base/**"
+      - "templates/**"
+      - ".github/workflows/build-images.yml"
+  schedule:
+    # Weekly rebuild (Sunday 03:00 UTC) for base OS & agent/tool updates
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      mise_default_tools:
+        description: "Override MISE_DEFAULT_TOOLS build arg for devbox-base"
+        required: false
+        default: "node@lts python@3.12 go@latest rust@stable"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  discover-templates:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+      has_templates: ${{ steps.discover.outputs.has_templates }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Discover template Dockerfiles
+        id: discover
+        run: |
+          templates=$(find templates -mindepth 2 -maxdepth 2 -name Dockerfile -printf '%h\n' \
+            | sed 's|^templates/||' \
+            | sort \
+            | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          count=$(jq 'length' <<< "$templates")
+          echo "Discovered ${count} template(s): ${templates}"
+          echo "matrix=${templates}" >> "$GITHUB_OUTPUT"
+          if [[ "$count" -gt 0 ]]; then
+            echo "has_templates=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_templates=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  base:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      base_ref: ${{ steps.base_ref.outputs.ref }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/devbox-base
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build devbox-base:latest for verification
+        uses: docker/build-push-action@v6
+        with:
+          context: ./base
+          file: ./base/Dockerfile
+          load: true
+          push: false
+          tags: devbox-base:latest
+          build-args: |
+            MISE_DEFAULT_TOOLS=${{ inputs.mise_default_tools || 'node@lts python@3.12 go@latest rust@stable' }}
+          cache-from: type=gha,scope=base
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=base' || '' }}
+
+      - name: Smoke test devbox-base:latest
+        run: |
+          docker run --rm devbox-base:latest bash -lc '
+            set -euo pipefail
+            for bin in ssh curl git rg fd jq mise rex tailscale tailscaled opencode pi; do
+              command -v "$bin" >/dev/null || { echo "Missing binary: $bin" >&2; exit 1; }
+            done
+            test -x /usr/local/bin/boot-services.sh
+            test -x /usr/local/bin/start-tailscaled.sh
+            test -x /usr/local/bin/rex-ts-status.sh
+            test -d /etc/devbox/boot.d
+            echo "Base smoke test passed."
+          '
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push devbox-base to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./base
+          file: ./base/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            MISE_DEFAULT_TOOLS=${{ inputs.mise_default_tools || 'node@lts python@3.12 go@latest rust@stable' }}
+          cache-from: type=gha,scope=base
+
+      - name: Resolve base image ref for downstream template builds
+        id: base_ref
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            ref=$(printf '%s\n' '${{ steps.meta.outputs.tags }}' | grep ':sha-' | head -n 1)
+            if [[ -z "$ref" ]]; then
+              ref=$(printf '%s\n' '${{ steps.meta.outputs.tags }}' | head -n 1)
+            fi
+            echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=devbox-base:latest" >> "$GITHUB_OUTPUT"
+          fi
+
+  templates:
+    needs: [base, discover-templates]
+    if: ${{ needs.discover-templates.outputs.has_templates == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        template: ${{ fromJson(needs.discover-templates.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build local devbox-base:latest for PR template verification
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./base
+          file: ./base/Dockerfile
+          load: true
+          push: false
+          tags: devbox-base:latest
+          build-args: |
+            MISE_DEFAULT_TOOLS=${{ inputs.mise_default_tools || 'node@lts python@3.12 go@latest rust@stable' }}
+          cache-from: type=gha,scope=base
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/devbox-${{ matrix.template }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build devbox-${{ matrix.template }}:latest for PR verification
+        if: github.event_name == 'pull_request'
+        env:
+          DOCKER_BUILDKIT: 1
+        run: |
+          docker build \
+            --build-arg BASE_IMAGE=devbox-base:latest \
+            -t "devbox-${{ matrix.template }}:latest" \
+            "./templates/${{ matrix.template }}"
+
+      - name: Build devbox-${{ matrix.template }}:latest for verification
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./templates/${{ matrix.template }}
+          file: ./templates/${{ matrix.template }}/Dockerfile
+          load: true
+          push: false
+          tags: devbox-${{ matrix.template }}:latest
+          build-args: |
+            BASE_IMAGE=${{ needs.base.outputs.base_ref }}
+          cache-from: type=gha,scope=template-${{ matrix.template }}
+          cache-to: type=gha,mode=max,scope=template-${{ matrix.template }}
+
+      - name: Smoke test devbox-${{ matrix.template }}:latest
+        run: |
+          docker run --rm "devbox-${{ matrix.template }}:latest" bash -lc '
+            set -euo pipefail
+            for bin in ssh curl git rg fd jq mise rex tailscale tailscaled opencode pi; do
+              command -v "$bin" >/dev/null || { echo "Missing base binary: $bin" >&2; exit 1; }
+            done
+            test -x /usr/local/bin/boot-services.sh
+            test -x /usr/local/bin/start-tailscaled.sh
+            test -x /usr/local/bin/rex-ts-status.sh
+          '
+          if [[ -f "templates/${{ matrix.template }}/smoke-test.sh" ]]; then
+            docker run --rm -i "devbox-${{ matrix.template }}:latest" bash -l < "templates/${{ matrix.template }}/smoke-test.sh"
+          fi
+
+      - name: Push devbox-${{ matrix.template }} to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./templates/${{ matrix.template }}
+          file: ./templates/${{ matrix.template }}/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BASE_IMAGE=${{ needs.base.outputs.base_ref }}
+          cache-from: type=gha,scope=template-${{ matrix.template }}

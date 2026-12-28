@@ -17,17 +17,21 @@ usage() {
 Usage: devbox <command> [options]
 
 Commands:
-  build [options]                Build the reusable base image locally (default: devbox-base:latest)
+  build [options]                Build the base image or a template image locally
+    --template <name>            Build templates/<name>/Dockerfile as devbox-<name>:latest (default: base)
+    --base-image <name:tag>      Base image for template builds (default: ghcr.io/nok500/devbox-base:latest)
     --no-cache                   Build without Docker layer cache
-    --tools "<specs>"            Override MISE_DEFAULT_TOOLS (use "" for minimal)
-    --image <name:tag>           Override image tag (default: devbox-base:latest)
+    --tools "<specs>"            Override MISE_DEFAULT_TOOLS for base build (use "" for minimal)
+    --image <name:tag>           Override image tag (default: devbox-base:latest or devbox-<template>:latest)
 
-  init [dir] [--force]           Copy default .devcontainer/devcontainer.json into [dir]
+  init [dir] [options]           Copy a .devcontainer/devcontainer.json template into [dir]
+    --template <name>            Template name under templates/ (default: default; e.g. rea)
+    --force                      Overwrite existing .devcontainer/devcontainer.json
 
   up [dir] [options]             Start (or create) an isolated dev container for [dir]
     --name, --hostname <name>    Container & Tailscale name: devbox-<name> (default: devbox-<project-name>)
     --image <name:tag>           Container image to use (default: ghcr.io/nok500/devbox-base:latest;
-                                 shorthand like devbox-base:latest pulls from GHCR if not local)
+                                 shorthand like devbox-rea:latest pulls from GHCR if not local)
     --pull                       Always pull the latest image from registry before starting
     --ssh-agent                  Forward host $SSH_AUTH_SOCK into the container
     --tailscaled                 Also start rootless userspace tailscaled on boot
@@ -48,9 +52,9 @@ Commands:
 Examples:
   devbox doctor
   devbox up ~/projects/my-app
-  devbox up ~/projects/my-app --image=devbox-base:latest
+  devbox up ~/projects/my-app --image=devbox-rea:latest
   devbox up ~/projects/my-app --name myapp --ssh-agent
-  devbox build
+  devbox build --template rea
   devbox status ~/projects/my-app
   devbox shell --name myapp
   devbox stop ~/projects/my-app
@@ -279,22 +283,35 @@ PY
 }
 
 # Ensure the requested container image is available locally, pulling from GHCR
-# (including shorthand like devbox-base:latest -> ${DEVBOX_REGISTRY}/devbox-base:latest)
-# or falling back to a local build when appropriate.
+# (including shorthand like devbox-base:latest or devbox-rea:latest -> ${DEVBOX_REGISTRY}/<image>)
+# or falling back to a local build when a matching Dockerfile exists in this repo.
 ensure_image() {
     local image="$1"
     local force_pull="${2:-false}"
     local auto_build="${3:-true}"
 
-    local is_devbox_base=false
     local pull_ref="$image"
+    local repo_part="$image"
+    local is_devbox_base=false
+    local local_template=""
 
-    if [[ "$image" == "devbox-base" || "$image" == devbox-base:* ]]; then
-        is_devbox_base=true
+    # Shorthand devbox-* image without registry prefix -> resolve against DEVBOX_REGISTRY
+    if [[ "$image" != */* && "$image" == devbox-* ]]; then
         pull_ref="${DEVBOX_REGISTRY}/${image}"
-    elif [[ "$image" == "${DEVBOX_REGISTRY}/devbox-base" || "$image" == "${DEVBOX_REGISTRY}/devbox-base:"* ]]; then
-        is_devbox_base=true
+        repo_part="${image%%:*}"
+    elif [[ "$image" == "${DEVBOX_REGISTRY}/devbox-"* ]]; then
         pull_ref="$image"
+        local stripped="${image#"${DEVBOX_REGISTRY}/"}"
+        repo_part="${stripped%%:*}"
+    fi
+
+    if [[ "$repo_part" == "devbox-base" ]]; then
+        is_devbox_base=true
+    elif [[ "$repo_part" == devbox-* ]]; then
+        local candidate="${repo_part#devbox-}"
+        if [[ -f "${REPO_ROOT}/templates/${candidate}/Dockerfile" ]]; then
+            local_template="$candidate"
+        fi
     fi
 
     local has_local=false
@@ -319,10 +336,16 @@ ensure_image() {
         return 0
     fi
 
-    if [[ "$auto_build" == "true" && "$is_devbox_base" == "true" ]]; then
-        warn "Could not pull '${pull_ref}' from registry. Building '${image}' locally instead..."
-        cmd_build --image "$image"
-        return 0
+    if [[ "$auto_build" == "true" ]]; then
+        if [[ "$is_devbox_base" == "true" ]]; then
+            warn "Could not pull '${pull_ref}' from registry. Building '${image}' locally instead..."
+            cmd_build --image "$image"
+            return 0
+        elif [[ -n "$local_template" ]]; then
+            warn "Could not pull '${pull_ref}' from registry. Building template '${local_template}' locally as '${image}'..."
+            cmd_build --template "$local_template" --image "$image"
+            return 0
+        fi
     fi
 
     die "Image '${image}' not found locally and could not be pulled from '${pull_ref}'."
@@ -429,11 +452,33 @@ cmd_build() {
     local no_cache=false
     local tools_override=""
     local tools_set=false
-    local image="devbox-base:latest"
+    local template=""
+    local base_image=""
+    local image=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --no-cache) no_cache=true; shift ;;
+            --template)
+                [[ $# -ge 2 ]] || die "--template requires a value"
+                template="$2"
+                shift 2
+                ;;
+            --template=*)
+                template="${1#*=}"
+                [[ -n "$template" ]] || die "--template requires a value"
+                shift
+                ;;
+            --base-image)
+                [[ $# -ge 2 ]] || die "--base-image requires a value"
+                base_image="$2"
+                shift 2
+                ;;
+            --base-image=*)
+                base_image="${1#*=}"
+                [[ -n "$base_image" ]] || die "--base-image requires a value"
+                shift
+                ;;
             --tools)
                 [[ $# -ge 2 ]] || die "--tools requires a value"
                 tools_override="$2"
@@ -460,6 +505,30 @@ cmd_build() {
         esac
     done
 
+    if [[ -n "$template" && "$template" != "base" && "$template" != "default" ]]; then
+        local template_dir="${REPO_ROOT}/templates/${template}"
+        [[ -f "${template_dir}/Dockerfile" ]] || die "Template '${template}' does not have a Dockerfile (${template_dir}/Dockerfile)."
+        image="${image:-devbox-${template}:latest}"
+        base_image="${base_image:-$DEVBOX_IMAGE}"
+        ensure_image "$base_image" "false" "true"
+
+        local build_args=(
+            build
+            -t "$image"
+            --build-arg "BASE_IMAGE=${base_image}"
+        )
+        if [[ "$no_cache" == "true" ]]; then
+            build_args+=(--no-cache)
+        fi
+        build_args+=("$template_dir")
+
+        log "Building template image '${image}' from '${template_dir}' (base: ${base_image})..."
+        docker "${build_args[@]}"
+        log "Built '${image}' successfully."
+        return 0
+    fi
+
+    image="${image:-devbox-base:latest}"
     local tools="$MISE_DEFAULT_TOOLS"
     if [[ "$tools_set" == "true" ]]; then
         tools="$tools_override"
@@ -489,16 +558,30 @@ cmd_build() {
 
 cmd_init() {
     local target_dir="$PWD"
+    local template="default"
     local force=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --template)
+                [[ $# -ge 2 ]] || die "--template requires a value"
+                template="$2"
+                shift 2
+                ;;
+            --template=*)
+                template="${1#*=}"
+                [[ -n "$template" ]] || die "--template requires a value"
+                shift
+                ;;
             --force) force=true; shift ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for init: $1" ;;
             *) target_dir="$1"; shift ;;
         esac
     done
+
+    local src_template="${REPO_ROOT}/templates/${template}/.devcontainer/devcontainer.json"
+    [[ -f "$src_template" ]] || die "Template config not found: ${src_template}"
 
     local workspace
     workspace="$(resolve_workspace "$target_dir")"
@@ -509,8 +592,8 @@ cmd_init() {
     fi
 
     mkdir -p "${workspace}/.devcontainer"
-    cp "$DEFAULT_TEMPLATE" "$dest"
-    log "Created ${dest}"
+    cp "$src_template" "$dest"
+    log "Created ${dest} (template: ${template})"
 }
 
 cmd_up() {

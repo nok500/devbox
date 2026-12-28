@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/devcontainers/spec/main/schemas/devContainer.base.schema.json",
+  "name": "DevBox REA (${localWorkspaceFolderBasename})",
+  "image": "ghcr.io/nok500/devbox-rea:latest",
+  "remoteUser": "dev",
+  "updateRemoteUserUID": true,
+  "overrideCommand": true,
+  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind,consistency=cached",
+  "runArgs": [
+    "--init",
+    "--label",
+    "devbox.managed=true"
+  ],
+  "remoteEnv": {
+    "DEVBOX_NAME": "${localWorkspaceFolderBasename}",
+    "REX_TAILSCALE_HOSTNAME": "${localEnv:REX_TAILSCALE_HOSTNAME}",
+    "REX_TAILSCALE_TAGS": "${localEnv:REX_TAILSCALE_TAGS}",
+    "REX_TAILSCALE_CONTROL_URL": "${localEnv:REX_TAILSCALE_CONTROL_URL}",
+    "REX_TAILSCALE_ALLOW_TAILNET_MEMBERS": "${localEnv:REX_TAILSCALE_ALLOW_TAILNET_MEMBERS}",
+    "ENABLE_TAILSCALED": "${localEnv:ENABLE_TAILSCALED}"
+  },
+  "postStartCommand": "/usr/local/bin/boot-services.sh",
+  "shutdownAction": "stopContainer"
+}

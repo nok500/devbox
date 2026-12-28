@@ -118,8 +118,21 @@ persist_passthrough_env() {
     )
 }
 
+# Run optional template boot hooks installed in /etc/devbox/boot.d/*.sh
+run_boot_hooks() {
+    local hooks_dir="/etc/devbox/boot.d"
+    [[ -d "$hooks_dir" ]] || return 0
+    local hook
+    for hook in "$hooks_dir"/*.sh; do
+        [[ -x "$hook" ]] || continue
+        log "Running boot hook: $(basename "$hook")"
+        "$hook" || warn "Boot hook '$(basename "$hook")' exited with status $?"
+    done
+}
+
 sync_agent_configs
 persist_passthrough_env
+run_boot_hooks
 
 # Record active workspace path (matches the project folder passed to `devbox up`)
 # and cd into it before starting Rex so both Rex and interactive shells land there.

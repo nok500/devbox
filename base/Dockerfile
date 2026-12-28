@@ -98,7 +98,8 @@ RUN groupadd --gid "${USER_GID}" "${USER_NAME}" \
 COPY --chmod=0755 scripts/boot-services.sh /usr/local/bin/boot-services.sh
 COPY --chmod=0755 scripts/start-tailscaled.sh /usr/local/bin/start-tailscaled.sh
 COPY --chmod=0755 scripts/rex-ts-status.sh /usr/local/bin/rex-ts-status.sh
-RUN printf '%s\n' \
+RUN install -d -m 0755 /etc/devbox/boot.d \
+    && printf '%s\n' \
     'export PATH="${HOME}/.opencode/bin:${HOME}/.pi/bin:${HOME}/.local/share/mise/shims:${HOME}/.cargo/bin:${HOME}/go/bin:${HOME}/.local/bin:${PATH}:/usr/sbin:/sbin"' \
     > /etc/profile.d/devbox-path.sh \
     && chmod 0644 /etc/profile.d/devbox-path.sh
