@@ -22,7 +22,7 @@ on:
       mise_default_tools:
         description: "Override MISE_DEFAULT_TOOLS build arg for devbox-base"
         required: false
-        default: "node@lts python@3.12 go@latest rust@stable"
+        default: "node@lts python@3.12"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -94,7 +94,7 @@ jobs:
           push: false
           tags: devbox-base:latest
           build-args: |
-            MISE_DEFAULT_TOOLS=${{ inputs.mise_default_tools || 'node@lts python@3.12 go@latest rust@stable' }}
+            MISE_DEFAULT_TOOLS=${{ inputs.mise_default_tools || 'node@lts python@3.12' }}
           cache-from: type=gha,scope=base
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=base' || '' }}
 
@@ -133,7 +133,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            MISE_DEFAULT_TOOLS=${{ inputs.mise_default_tools || 'node@lts python@3.12 go@latest rust@stable' }}
+            MISE_DEFAULT_TOOLS=${{ inputs.mise_default_tools || 'node@lts python@3.12' }}
           cache-from: type=gha,scope=base
 
       - name: Resolve base image ref for downstream template builds
@@ -186,7 +186,7 @@ jobs:
           push: false
           tags: devbox-base:latest
           build-args: |
-            MISE_DEFAULT_TOOLS=${{ inputs.mise_default_tools || 'node@lts python@3.12 go@latest rust@stable' }}
+            MISE_DEFAULT_TOOLS=${{ inputs.mise_default_tools || 'node@lts python@3.12' }}
           cache-from: type=gha,scope=base
 
       - name: Extract Docker metadata

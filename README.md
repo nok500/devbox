@@ -8,7 +8,7 @@ Every container boots with:
 - **`curl`**, `git`, `ripgrep`, `fd`, `jq`, and standard build essentials
 - **Rex server auto-started on boot over Tailscale** via Rex's embedded `tsnet` node (zero root privileges, no `/dev/net/tun`, no `CAP_NET_ADMIN`)
 - **Tailscale CLI + `tailscaled`** installed and runnable in rootless userspace-networking mode
-- **`mise`** polyglot toolchain manager preloaded with Node.js (LTS), Python 3.12, Go, and Rust
+- **`mise`** polyglot toolchain manager preloaded with Node.js (LTS) and Python 3.12 (install Go, Rust, or any other runtime on demand via `mise use`)
 - **Coding agents pre-installed**: **`pi`** (`pi.dev`) and **`opencode`** (`opencode.ai`) ready out of the box, automatically inheriting your host's providers, OAuth logins, and MCP servers via read-only config sync on boot
 
 ---
@@ -103,8 +103,8 @@ devbox build
 # Minimal (just ssh, curl, git, rex, tailscale, mise binary):
 devbox build --tools ""
 
-# Custom set:
-devbox build --tools "node@lts python@3.12"
+# Custom set (e.g. include Go and Rust):
+devbox build --tools "node@lts python@3.12 go@latest rust@stable"
 ```
 
 ---

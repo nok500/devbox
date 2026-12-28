@@ -13,9 +13,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xxd \
     && rm -rf /var/lib/apt/lists/*
 
-# Boot hook that re-applies REA registration into OpenCode & Pi after host config sync
-COPY --chmod=0755 scripts/10-rea-setup.sh /etc/devbox/boot.d/10-rea-setup.sh
-
 USER dev
 WORKDIR /home/dev
 
@@ -24,6 +21,12 @@ ARG REA_VERSION=latest
 RUN npm install --global "rea-agents@${REA_VERSION}" \
     && mise reshim \
     && command -v rea \
-    && rea setup --yes --client opencode --client pi --json >/dev/null
+    && rea setup --yes --client opencode --client pi --json >/dev/null \
+    && npm cache clean --force \
+    && rm -rf "${HOME}/.npm" /tmp/*
+
+# Boot hook that re-applies REA registration into OpenCode & Pi after host config sync
+# Installed last so hook edits reuse cached REA install layers
+COPY --chmod=0755 scripts/10-rea-setup.sh /etc/devbox/boot.d/10-rea-setup.sh
 
 WORKDIR /workspaces

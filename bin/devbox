@@ -79,7 +79,7 @@ load_config() {
     fi
     DEVBOX_REGISTRY="${DEVBOX_REGISTRY:-ghcr.io/nok500}"
     DEVBOX_IMAGE="${DEVBOX_IMAGE:-${DEVBOX_REGISTRY}/devbox-base:latest}"
-    MISE_DEFAULT_TOOLS="${MISE_DEFAULT_TOOLS-node@lts python@3.12 go@latest rust@stable}"
+    MISE_DEFAULT_TOOLS="${MISE_DEFAULT_TOOLS-node@lts python@3.12}"
     FORWARD_SSH_AGENT="${FORWARD_SSH_AGENT:-false}"
     ENABLE_TAILSCALED="${ENABLE_TAILSCALED:-false}"
     SYNC_AGENT_CONFIGS="${SYNC_AGENT_CONFIGS:-true}"
