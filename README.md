@@ -113,7 +113,7 @@ devbox build --tools "node@lts python@3.12 go@latest rust@stable"
 
 ### Spin up a dev container for any project
 
-No `.devcontainer/` folder is required in the target repo — `devbox up` applies the default template automatically, names the container `devbox-<project-name>`, and prints the Tailscale name and URL once the container is ready:
+No `.devcontainer/` folder is required in the target repo — `devbox up` lets you pick from the available images in `DEVBOX_REGISTRY` (defaulting to `devbox-base:latest`), names the container `devbox-<project-name>`, and prints the Tailscale name and URL once the container is ready:
 
 ```bash
 devbox up ~/path/to/my-project
@@ -122,8 +122,11 @@ devbox up ~/path/to/my-project
 Common options:
 
 ```bash
-# Pull/use a template image from GHCR (e.g. devbox-rea:latest with morluto/rea)
+# Skip the image picker and use a specific image directly (e.g. devbox-rea:latest)
 devbox up ~/path/to/my-project --image=devbox-rea:latest
+
+# Skip the image picker and immediately use the default image (devbox-base:latest)
+devbox up ~/path/to/my-project -y
 
 # Refresh the latest image from GHCR before starting
 devbox up ~/path/to/my-project --pull

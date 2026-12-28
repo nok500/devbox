@@ -30,8 +30,9 @@ Commands:
 
   up [dir] [options]             Start (or create) an isolated dev container for [dir]
     --name, --hostname <name>    Container & Tailscale name: devbox-<name> (default: devbox-<project-name>)
-    --image <name:tag>           Container image to use (default: ghcr.io/nok500/devbox-base:latest;
+    --image <name:tag>           Container image to use (skips interactive image picker;
                                  shorthand like devbox-rea:latest pulls from GHCR if not local)
+    -y, --yes                    Skip interactive image selection and use default image
     --pull                       Always pull the latest image from registry before starting
     --ssh-agent                  Forward host $SSH_AUTH_SOCK into the container
     --tailscaled                 Also start rootless userspace tailscaled on boot
@@ -413,6 +414,146 @@ with open(out_file, "w", encoding="utf-8") as f:
 PY
 }
 
+# Discover available devbox images from DEVBOX_REGISTRY (e.g. ghcr.io/nok500),
+# combined with local repo templates and DEVBOX_IMAGE (always listed first).
+discover_registry_images() {
+    python3 - "$DEVBOX_REGISTRY" "$DEVBOX_IMAGE" "${REPO_ROOT}/templates" <<'PY' || true
+import json
+import os
+import re
+import sys
+import urllib.request
+
+registry = (sys.argv[1] or "").rstrip("/")
+default_image = (sys.argv[2] or "").strip()
+templates_dir = sys.argv[3]
+
+discovered = []
+
+# 1. Remote discovery from GHCR (best-effort with short timeout)
+if registry.startswith("ghcr.io/"):
+    owner = registry.split("/", 1)[1].split("/", 1)[0]
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    remote_pkgs = []
+
+    if token:
+        for endpoint in (
+            f"https://api.github.com/users/{owner}/packages?package_type=container&per_page=100",
+            f"https://api.github.com/orgs/{owner}/packages?package_type=container&per_page=100",
+        ):
+            try:
+                req = urllib.request.Request(
+                    endpoint,
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "Authorization": f"Bearer {token}",
+                        "User-Agent": "devbox-cli",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    items = json.loads(resp.read().decode("utf-8", "replace"))
+                    for item in items:
+                        name = item.get("name") or ""
+                        if name.startswith("devbox-"):
+                            remote_pkgs.append(name)
+                if remote_pkgs:
+                    break
+            except Exception:
+                continue
+
+    if not remote_pkgs:
+        for url in (
+            f"https://github.com/{owner}?tab=packages&ecosystem=container&q=devbox",
+            f"https://github.com/orgs/{owner}/packages?ecosystem=container&q=devbox",
+        ):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "devbox-cli"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    body = resp.read().decode("utf-8", "replace")
+                    matches = re.findall(
+                        rf"/(?:users/{re.escape(owner)}/packages/container/package|orgs/{re.escape(owner)}/packages/container/package|{re.escape(owner)}/[^/\"']+/pkgs/container)/(devbox-[a-zA-Z0-9._-]+)",
+                        body,
+                    )
+                    remote_pkgs.extend(matches)
+                if remote_pkgs:
+                    break
+            except Exception:
+                continue
+
+    for pkg in sorted(set(remote_pkgs)):
+        discovered.append(f"{registry}/{pkg}:latest")
+
+# 2. Local repo templates (ensures offline availability and new templates)
+if os.path.isdir(templates_dir):
+    for entry in sorted(os.listdir(templates_dir)):
+        if os.path.isfile(os.path.join(templates_dir, entry, "Dockerfile")):
+            ref = f"{registry}/devbox-{entry}:latest" if registry else f"devbox-{entry}:latest"
+            discovered.append(ref)
+
+# Always place default_image first, followed by remaining unique images sorted
+ordered = []
+seen = set()
+if default_image:
+    ordered.append(default_image)
+    seen.add(default_image)
+
+for img in sorted(set(discovered)):
+    if img not in seen:
+        ordered.append(img)
+        seen.add(img)
+
+for img in ordered:
+    print(img)
+PY
+}
+
+# Prompt user interactively to pick an image from DEVBOX_REGISTRY.
+# Prints the menu and prompt to stderr; outputs the chosen image ref to stdout.
+prompt_select_image() {
+    local images=()
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && images+=("$line")
+    done < <(discover_registry_images)
+
+    if [[ ${#images[@]} -le 1 ]]; then
+        printf '%s' "${images[0]:-$DEVBOX_IMAGE}"
+        return 0
+    fi
+
+    printf '[devbox] Available images (%s):\n' "$DEVBOX_REGISTRY" >&2
+    local idx=1
+    local img suffix
+    for img in "${images[@]}"; do
+        suffix=""
+        if [[ $idx -eq 1 ]]; then
+            suffix=" (default)"
+        fi
+        printf '  %d) %s%s\n' "$idx" "$img" "$suffix" >&2
+        idx=$((idx + 1))
+    done
+
+    local count="${#images[@]}"
+    local choice=""
+    while true; do
+        printf 'Select image [1]: ' >&2
+        if ! IFS= read -r choice; then
+            echo "" >&2
+            die "Image selection cancelled."
+        fi
+        choice="${choice//[[:space:]]/}"
+        if [[ -z "$choice" ]]; then
+            printf '%s' "${images[0]}"
+            return 0
+        fi
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= count )); then
+            printf '%s' "${images[choice - 1]}"
+            return 0
+        fi
+        printf 'Invalid selection. Enter a number from 1 to %d (or press Enter for 1).\n' "$count" >&2
+    done
+}
+
 # Ensure the requested container image is available locally, pulling from GHCR
 # (including shorthand like devbox-base:latest or devbox-rea:latest -> ${DEVBOX_REGISTRY}/<image>)
 # or falling back to a local build when a matching Dockerfile exists in this repo.
@@ -734,6 +875,7 @@ cmd_up() {
     local target_dir=""
     local hostname_override=""
     local image_override=""
+    local non_interactive=false
     local force_pull=false
     local forward_ssh=""
     local enable_tailscaled=""
@@ -764,6 +906,7 @@ cmd_up() {
                 shift
                 ;;
             --pull) force_pull=true; shift ;;
+            -y|--yes) non_interactive=true; shift ;;
             --ssh-agent) forward_ssh="true"; shift ;;
             --no-ssh-agent) forward_ssh="false"; shift ;;
             --tailscaled) enable_tailscaled="true"; shift ;;
@@ -810,6 +953,7 @@ cmd_up() {
 
     # Detect container name collisions before calling devcontainer CLI
     local existing_by_name=""
+    local creating_new=true
     existing_by_name="$(docker ps -a --filter "name=^/${container_name}$" --format '{{.ID}}' | head -n 1)"
     if [[ -n "$existing_by_name" ]]; then
         local existing_ws existing_hn
@@ -817,12 +961,29 @@ cmd_up() {
         existing_hn="$(docker inspect --format '{{ index .Config.Labels "devbox.hostname" }}' "$existing_by_name" 2>/dev/null || true)"
         if [[ "$existing_ws" != "$workspace" ]]; then
             die "Container name '${container_name}' is already in use${existing_ws:+ (workspace: ${existing_ws})}. Pass --name <custom> or remove it first."
-        elif [[ "$rebuild" == "true" ]]; then
-            docker exec -u dev "$existing_by_name" rex --autostart=false server stop >/dev/null 2>&1 || true
-            docker rm -f "$existing_by_name" >/dev/null 2>&1 || true
-        elif [[ -n "$existing_hn" && "$existing_hn" != "$ts_hostname" ]]; then
-            die "Container '${container_name}' already exists with Tailscale hostname '${existing_hn}'. Pass --rebuild to recreate it."
+        elif [[ "$rebuild" != "true" ]]; then
+            creating_new=false
+            if [[ -n "$existing_hn" && "$existing_hn" != "$ts_hostname" ]]; then
+                die "Container '${container_name}' already exists with Tailscale hostname '${existing_hn}'. Pass --rebuild to recreate it."
+            fi
         fi
+    fi
+
+    local base_config
+    base_config="$(project_devcontainer_path "$workspace")"
+
+    local effective_image="${image_override:-$DEVBOX_IMAGE}"
+    local force_image_override="false"
+    [[ -n "$image_override" ]] && force_image_override="true"
+
+    # Prompt to choose from available registry images when creating/rebuilding without --image
+    if [[ -z "$image_override" && -z "$base_config" && "$creating_new" == "true" && "$non_interactive" != "true" && -t 0 && -t 1 ]]; then
+        effective_image="$(prompt_select_image)"
+    fi
+
+    if [[ -n "$existing_by_name" && "$rebuild" == "true" ]]; then
+        docker exec -u dev "$existing_by_name" rex --autostart=false server stop >/dev/null 2>&1 || true
+        docker rm -f "$existing_by_name" >/dev/null 2>&1 || true
     fi
 
     local use_ssh_agent="${forward_ssh:-$FORWARD_SSH_AGENT}"
@@ -838,12 +999,6 @@ cmd_up() {
         --id-label "devbox.hostname=${ts_hostname}"
     )
 
-    local effective_image="${image_override:-$DEVBOX_IMAGE}"
-    local force_image_override="false"
-    [[ -n "$image_override" ]] && force_image_override="true"
-
-    local base_config
-    base_config="$(project_devcontainer_path "$workspace")"
     if [[ -z "$base_config" ]]; then
         ensure_image "$effective_image" "$force_pull" "$auto_build"
         base_config="$DEFAULT_TEMPLATE"
