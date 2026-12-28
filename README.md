@@ -79,25 +79,20 @@ cp .env.example .env
 
 > **Note:** If you leave `REX_TS_AUTHKEY` blank, Rex still starts with `--tailscale` and prints an interactive sign-in URL (`devbox status` or `rex server tailscale login`).
 
-### 4. Build (or Pull) the Base Image
+### 4. Verify Setup (No Local Build Needed!)
 
 ```bash
 devbox doctor
+```
+
+By default, `devbox up` automatically pulls the prebuilt `ghcr.io/nok500/devbox-base:latest` image published by GitHub Actions (no local build needed).
+
+If you want to build a custom local image instead (or build a minimal image without pre-installed `mise` toolchains):
+
+```bash
+# Build default local image (devbox-base:latest):
 devbox build
-```
 
-Alternatively, pull the prebuilt image published by GitHub Actions to GHCR:
-
-```bash
-docker pull ghcr.io/nok500/devbox-base:latest
-docker tag ghcr.io/nok500/devbox-base:latest devbox-base:latest
-```
-
-(Or set `DEVBOX_IMAGE=ghcr.io/nok500/devbox-base:latest` in `.env`.)
-
-To customize pre-installed `mise` toolchains (or build a minimal image without them):
-
-```bash
 # Minimal (just ssh, curl, git, rex, tailscale, mise binary):
 devbox build --tools ""
 
@@ -120,6 +115,12 @@ devbox up ~/path/to/my-project
 Common options:
 
 ```bash
+# Pull/use a specific image (shorthand devbox-base:latest pulls from GHCR if not local)
+devbox up ~/path/to/my-project --image=devbox-base:latest
+
+# Refresh the latest image from GHCR before starting
+devbox up ~/path/to/my-project --pull
+
 # Custom container & Tailscale name -> devbox-agent-1 (defaults to devbox-<project-name>)
 devbox up ~/path/to/my-project --name agent-1
 

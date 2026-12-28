@@ -17,7 +17,7 @@ usage() {
 Usage: devbox <command> [options]
 
 Commands:
-  build [options]                Build the reusable base image (devbox-base:latest)
+  build [options]                Build the reusable base image locally (default: devbox-base:latest)
     --no-cache                   Build without Docker layer cache
     --tools "<specs>"            Override MISE_DEFAULT_TOOLS (use "" for minimal)
     --image <name:tag>           Override image tag (default: devbox-base:latest)
@@ -26,12 +26,15 @@ Commands:
 
   up [dir] [options]             Start (or create) an isolated dev container for [dir]
     --name, --hostname <name>    Container & Tailscale name: devbox-<name> (default: devbox-<project-name>)
+    --image <name:tag>           Container image to use (default: ghcr.io/nok500/devbox-base:latest;
+                                 shorthand like devbox-base:latest pulls from GHCR if not local)
+    --pull                       Always pull the latest image from registry before starting
     --ssh-agent                  Forward host $SSH_AUTH_SOCK into the container
     --tailscaled                 Also start rootless userspace tailscaled on boot
     --sync-agent-configs         Sync host Pi & OpenCode configs read-only on boot (default)
     --no-sync-agent-configs      Do not mount or sync host Pi & OpenCode configs
     --rebuild                    Recreate the container from scratch
-    --no-auto-build              Fail instead of auto-building missing base image
+    --no-auto-build              Fail instead of falling back to local build if pull fails
 
   shell [dir] [--name <name>]    Open an interactive bash shell in the container
   exec [dir] -- <cmd...>         Run a command inside the container
@@ -44,9 +47,10 @@ Commands:
 
 Examples:
   devbox doctor
-  devbox build
   devbox up ~/projects/my-app
+  devbox up ~/projects/my-app --image=devbox-base:latest
   devbox up ~/projects/my-app --name myapp --ssh-agent
+  devbox build
   devbox status ~/projects/my-app
   devbox shell --name myapp
   devbox stop ~/projects/my-app
@@ -69,7 +73,8 @@ load_config() {
     if [[ -n "$workspace" && -f "${workspace}/.env.devbox" ]]; then
         load_env_file "${workspace}/.env.devbox"
     fi
-    DEVBOX_IMAGE="${DEVBOX_IMAGE:-devbox-base:latest}"
+    DEVBOX_REGISTRY="${DEVBOX_REGISTRY:-ghcr.io/nok500}"
+    DEVBOX_IMAGE="${DEVBOX_IMAGE:-${DEVBOX_REGISTRY}/devbox-base:latest}"
     MISE_DEFAULT_TOOLS="${MISE_DEFAULT_TOOLS-node@lts python@3.12 go@latest rust@stable}"
     FORWARD_SSH_AGENT="${FORWARD_SSH_AGENT:-false}"
     ENABLE_TAILSCALED="${ENABLE_TAILSCALED:-false}"
@@ -158,14 +163,16 @@ project_has_devcontainer() {
 }
 
 # Build a temporary strict-JSON devcontainer config combining a base config
-# with the container name and dynamic Docker mount strings (including kernel-enforced `readonly` mounts).
+# with the container name, image, and dynamic Docker mount strings (including kernel-enforced `readonly` mounts).
 build_runtime_config() {
     local base_config="$1"
     local out_file="$2"
     local container_name="$3"
-    shift 3
+    local image_name="$4"
+    local force_image_override="$5"
+    shift 5
 
-    python3 - "$base_config" "$out_file" "$DEVBOX_IMAGE" "$DEFAULT_TEMPLATE" "$container_name" "$@" <<'PY'
+    python3 - "$base_config" "$out_file" "$image_name" "$force_image_override" "$DEFAULT_TEMPLATE" "$container_name" "$@" <<'PY'
 import json
 import os
 import re
@@ -173,10 +180,11 @@ import sys
 
 base_config = sys.argv[1]
 out_file = sys.argv[2]
-devbox_image = sys.argv[3]
-default_template = sys.argv[4]
-container_name = sys.argv[5]
-extra_mounts = sys.argv[6:]
+image_name = sys.argv[3]
+force_image_override = sys.argv[4] == "true"
+default_template = sys.argv[5]
+container_name = sys.argv[6]
+extra_mounts = sys.argv[7:]
 
 with open(base_config, "r", encoding="utf-8") as f:
     raw = f.read()
@@ -233,9 +241,13 @@ if isinstance(data.get("dockerFile"), str) and not os.path.isabs(data["dockerFil
 if isinstance(data.get("context"), str) and not os.path.isabs(data["context"]):
     data["context"] = os.path.normpath(os.path.join(cfg_dir, data["context"]))
 
-# Allow DEVBOX_IMAGE override when using the default template
-if os.path.abspath(base_config) == os.path.abspath(default_template) and devbox_image:
-    data["image"] = devbox_image
+# Apply image override when using the default template or explicit --image
+if image_name and (force_image_override or os.path.abspath(base_config) == os.path.abspath(default_template)):
+    data["image"] = image_name
+    if force_image_override:
+        data.pop("build", None)
+        data.pop("dockerFile", None)
+        data.pop("context", None)
 
 # Assign deterministic Docker container name (devbox-<project-name> or devbox-<custom>)
 run_args = list(data.get("runArgs", []))
@@ -264,6 +276,56 @@ with open(out_file, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
 PY
+}
+
+# Ensure the requested container image is available locally, pulling from GHCR
+# (including shorthand like devbox-base:latest -> ${DEVBOX_REGISTRY}/devbox-base:latest)
+# or falling back to a local build when appropriate.
+ensure_image() {
+    local image="$1"
+    local force_pull="${2:-false}"
+    local auto_build="${3:-true}"
+
+    local is_devbox_base=false
+    local pull_ref="$image"
+
+    if [[ "$image" == "devbox-base" || "$image" == devbox-base:* ]]; then
+        is_devbox_base=true
+        pull_ref="${DEVBOX_REGISTRY}/${image}"
+    elif [[ "$image" == "${DEVBOX_REGISTRY}/devbox-base" || "$image" == "${DEVBOX_REGISTRY}/devbox-base:"* ]]; then
+        is_devbox_base=true
+        pull_ref="$image"
+    fi
+
+    local has_local=false
+    if docker image inspect "$image" >/dev/null 2>&1; then
+        has_local=true
+    fi
+
+    if [[ "$has_local" == "true" && "$force_pull" != "true" ]]; then
+        return 0
+    fi
+
+    log "Pulling image '${pull_ref}'..."
+    if docker pull "$pull_ref"; then
+        if [[ "$pull_ref" != "$image" ]]; then
+            docker tag "$pull_ref" "$image"
+        fi
+        return 0
+    fi
+
+    if [[ "$has_local" == "true" ]]; then
+        warn "Could not pull '${pull_ref}'; continuing with existing local image '${image}'."
+        return 0
+    fi
+
+    if [[ "$auto_build" == "true" && "$is_devbox_base" == "true" ]]; then
+        warn "Could not pull '${pull_ref}' from registry. Building '${image}' locally instead..."
+        cmd_build --image "$image"
+        return 0
+    fi
+
+    die "Image '${image}' not found locally and could not be pulled from '${pull_ref}'."
 }
 
 # Wait briefly for Rex's embedded Tailscale node to publish its name and URL, then print them.
@@ -367,7 +429,7 @@ cmd_build() {
     local no_cache=false
     local tools_override=""
     local tools_set=false
-    local image="$DEVBOX_IMAGE"
+    local image="devbox-base:latest"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -378,10 +440,20 @@ cmd_build() {
                 tools_set=true
                 shift 2
                 ;;
+            --tools=*)
+                tools_override="${1#*=}"
+                tools_set=true
+                shift
+                ;;
             --image)
                 [[ $# -ge 2 ]] || die "--image requires a value"
                 image="$2"
                 shift 2
+                ;;
+            --image=*)
+                image="${1#*=}"
+                [[ -n "$image" ]] || die "--image requires a value"
+                shift
                 ;;
             -h|--help) usage; exit 0 ;;
             *) die "Unknown option for build: $1" ;;
@@ -444,6 +516,8 @@ cmd_init() {
 cmd_up() {
     local target_dir=""
     local hostname_override=""
+    local image_override=""
+    local force_pull=false
     local forward_ssh=""
     local enable_tailscaled=""
     local sync_agents=""
@@ -457,6 +531,22 @@ cmd_up() {
                 hostname_override="$2"
                 shift 2
                 ;;
+            --name=*|--hostname=*)
+                hostname_override="${1#*=}"
+                [[ -n "$hostname_override" ]] || die "${1%%=*} requires a value"
+                shift
+                ;;
+            --image)
+                [[ $# -ge 2 ]] || die "--image requires a value"
+                image_override="$2"
+                shift 2
+                ;;
+            --image=*)
+                image_override="${1#*=}"
+                [[ -n "$image_override" ]] || die "--image requires a value"
+                shift
+                ;;
+            --pull) force_pull=true; shift ;;
             --ssh-agent) forward_ssh="true"; shift ;;
             --no-ssh-agent) forward_ssh="false"; shift ;;
             --tailscaled) enable_tailscaled="true"; shift ;;
@@ -531,21 +621,23 @@ cmd_up() {
         --id-label "devbox.hostname=${ts_hostname}"
     )
 
+    local effective_image="${image_override:-$DEVBOX_IMAGE}"
+    local force_image_override="false"
+    [[ -n "$image_override" ]] && force_image_override="true"
+
     local base_config
     base_config="$(project_devcontainer_path "$workspace")"
     if [[ -z "$base_config" ]]; then
-        if ! docker image inspect "$DEVBOX_IMAGE" >/dev/null 2>&1; then
-            if [[ "$auto_build" == "true" ]]; then
-                log "Base image '${DEVBOX_IMAGE}' not found locally. Building it now..."
-                cmd_build --image "$DEVBOX_IMAGE"
-            else
-                die "Base image '${DEVBOX_IMAGE}' not found. Run 'devbox build' first."
-            fi
-        fi
+        ensure_image "$effective_image" "$force_pull" "$auto_build"
         base_config="$DEFAULT_TEMPLATE"
-        log "Using default devbox template for ${workspace}"
+        log "Using default devbox template for ${workspace} (image: ${effective_image})"
     else
-        log "Using project devcontainer config (${base_config})"
+        if [[ "$force_image_override" == "true" ]]; then
+            ensure_image "$effective_image" "$force_pull" "$auto_build"
+            log "Using project devcontainer config (${base_config}) with image override (${effective_image})"
+        else
+            log "Using project devcontainer config (${base_config})"
+        fi
     fi
 
     if [[ "$rebuild" == "true" ]]; then
@@ -633,7 +725,7 @@ cmd_up() {
     local tmp_config
     tmp_config="$(mktemp /tmp/devbox-config.XXXXXX.json)"
     trap 'rm -f "${tmp_config:-}"' RETURN
-    build_runtime_config "$base_config" "$tmp_config" "$container_name" "${extra_mounts[@]}"
+    build_runtime_config "$base_config" "$tmp_config" "$container_name" "$effective_image" "$force_image_override" "${extra_mounts[@]}"
     up_args+=(--override-config "$tmp_config")
 
     log "Starting dev container '${container_name}' for '${workspace}' (Tailscale node: ${ts_hostname})..."
@@ -700,6 +792,11 @@ cmd_shell() {
                 name_filter="$2"
                 shift 2
                 ;;
+            --name=*|--hostname=*)
+                name_filter="${1#*=}"
+                [[ -n "$name_filter" ]] || die "${1%%=*} requires a value"
+                shift
+                ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for shell: $1" ;;
             *) target_dir="$1"; shift ;;
@@ -743,6 +840,11 @@ cmd_status() {
                 name_filter="$2"
                 shift 2
                 ;;
+            --name=*|--hostname=*)
+                name_filter="${1#*=}"
+                [[ -n "$name_filter" ]] || die "${1%%=*} requires a value"
+                shift
+                ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for status: $1" ;;
             *) target_dir="$1"; shift ;;
@@ -784,6 +886,11 @@ cmd_logs() {
                 name_filter="$2"
                 shift 2
                 ;;
+            --name=*|--hostname=*)
+                name_filter="${1#*=}"
+                [[ -n "$name_filter" ]] || die "${1%%=*} requires a value"
+                shift
+                ;;
             -f|--follow) follow=true; shift ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for logs: $1" ;;
@@ -824,6 +931,11 @@ cmd_stop() {
                 name_filter="$2"
                 shift 2
                 ;;
+            --name=*|--hostname=*)
+                name_filter="${1#*=}"
+                [[ -n "$name_filter" ]] || die "${1%%=*} requires a value"
+                shift
+                ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for stop: $1" ;;
             *) target_dir="$1"; shift ;;
@@ -862,6 +974,11 @@ cmd_rm() {
                 [[ $# -ge 2 ]] || die "$1 requires a value"
                 name_filter="$2"
                 shift 2
+                ;;
+            --name=*|--hostname=*)
+                name_filter="${1#*=}"
+                [[ -n "$name_filter" ]] || die "${1%%=*} requires a value"
+                shift
                 ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for rm: $1" ;;
@@ -926,9 +1043,9 @@ cmd_doctor() {
     fi
 
     if command -v docker >/dev/null 2>&1 && docker image inspect "$DEVBOX_IMAGE" >/dev/null 2>&1; then
-        echo "[ok] Base image '${DEVBOX_IMAGE}' exists locally"
+        echo "[ok] Base image '${DEVBOX_IMAGE}' is cached locally"
     else
-        echo "[warn] Base image '${DEVBOX_IMAGE}' not built yet. Run: devbox build"
+        echo "[info] Base image '${DEVBOX_IMAGE}' not cached locally (will pull from GHCR on 'devbox up', or build locally with 'devbox build')"
     fi
 
     if command -v rex >/dev/null 2>&1; then

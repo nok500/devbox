@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/devcontainers/spec/main/schemas/devContainer.base.schema.json",
   "name": "DevBox (${localWorkspaceFolderBasename})",
-  "image": "devbox-base:latest",
+  "image": "ghcr.io/nok500/devbox-base:latest",
   "remoteUser": "dev",
   "updateRemoteUserUID": true,
   "overrideCommand": true,
