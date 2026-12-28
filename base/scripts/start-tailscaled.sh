@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="${PATH}:/usr/sbin:/sbin"
+
 # Starts a rootless, userspace-networking tailscaled daemon inside the container.
 # No --privileged, CAP_NET_ADMIN, or /dev/net/tun device is required.
 # Outbound tailnet connections from tools that support proxies can use:

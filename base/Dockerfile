@@ -94,10 +94,14 @@ RUN groupadd --gid "${USER_GID}" "${USER_NAME}" \
        "/home/${USER_NAME}/.local/state/devbox" \
     && chown -R "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}"
 
-# Install container boot and helper scripts
+# Install container boot and helper scripts and ensure login shells preserve devbox PATH
 COPY --chmod=0755 scripts/boot-services.sh /usr/local/bin/boot-services.sh
 COPY --chmod=0755 scripts/start-tailscaled.sh /usr/local/bin/start-tailscaled.sh
 COPY --chmod=0755 scripts/rex-ts-status.sh /usr/local/bin/rex-ts-status.sh
+RUN printf '%s\n' \
+    'export PATH="${HOME}/.opencode/bin:${HOME}/.pi/bin:${HOME}/.local/share/mise/shims:${HOME}/.cargo/bin:${HOME}/go/bin:${HOME}/.local/bin:${PATH}:/usr/sbin:/sbin"' \
+    > /etc/profile.d/devbox-path.sh \
+    && chmod 0644 /etc/profile.d/devbox-path.sh
 
 USER "${USER_NAME}"
 WORKDIR "/home/${USER_NAME}"
@@ -105,7 +109,7 @@ WORKDIR "/home/${USER_NAME}"
 ENV HOME="/home/${USER_NAME}" \
     XDG_RUNTIME_DIR="/tmp/runtime-${USER_NAME}" \
     MISE_YES=1 \
-    PATH="/home/${USER_NAME}/.opencode/bin:/home/${USER_NAME}/.pi/bin:/home/${USER_NAME}/.local/share/mise/shims:/home/${USER_NAME}/.cargo/bin:/home/${USER_NAME}/go/bin:/home/${USER_NAME}/.local/bin:${PATH}"
+    PATH="/home/${USER_NAME}/.opencode/bin:/home/${USER_NAME}/.pi/bin:/home/${USER_NAME}/.local/share/mise/shims:/home/${USER_NAME}/.cargo/bin:/home/${USER_NAME}/go/bin:/home/${USER_NAME}/.local/bin:${PATH}:/usr/sbin:/sbin"
 
 # Pre-install default language toolchains via mise (precompiled binaries)
 RUN if [ -n "${MISE_DEFAULT_TOOLS}" ]; then \
