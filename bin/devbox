@@ -40,12 +40,12 @@ Commands:
     --rebuild                    Recreate the container from scratch
     --no-auto-build              Fail instead of falling back to local build if pull fails
 
-  shell [dir] [--name <name>]    Open an interactive bash shell in the container
-  exec [dir] -- <cmd...>         Run a command inside the container
-  status [dir] [--name <name>]   Show Rex server & Tailscale status inside the container
-  logs [dir] [--name <name>] [-f|--follow]  Show Rex server logs inside the container
-  stop [dir] [--name <name>]     Gracefully stop Rex and the dev container
-  rm [dir] [--name <name>]       Stop and remove the dev container
+  shell [name|dir]               Open an interactive bash shell in the container
+  exec [name|dir] -- <cmd...>    Run a command inside the container
+  status [name|dir]              Show Rex server & Tailscale status inside the container
+  logs [name|dir] [-f|--follow]  Show Rex server logs inside the container
+  stop [name|dir]                Gracefully stop Rex and the dev container
+  rm [name|dir]                  Stop and remove the dev container
   ls [-a|--all]                  List running devbox containers (-a includes stopped)
   doctor                         Check Docker, devcontainer CLI, .env, and base image
 
@@ -55,9 +55,9 @@ Examples:
   devbox up ~/projects/my-app --image=devbox-rea:latest
   devbox up ~/projects/my-app --name myapp --ssh-agent
   devbox build --template rea
-  devbox status ~/projects/my-app
-  devbox shell --name myapp
-  devbox stop ~/projects/my-app
+  devbox status devbox-my-app
+  devbox shell myapp
+  devbox stop devbox-my-app
 EOF
 }
 
@@ -152,6 +152,47 @@ find_container_id() {
     printf '%s' "$cid"
 }
 
+find_container_by_name_or_id() {
+    local query="$1"
+    local running_only="${2:-false}"
+    local ps_flags=()
+    if [[ "$running_only" != "true" ]]; then
+        ps_flags+=(-a)
+    fi
+
+    local cid=""
+    # 1. Exact Docker container name (e.g. devbox-lab or legacy container name)
+    cid="$(docker ps "${ps_flags[@]}" --filter "label=devbox.managed=true" --filter "name=^/${query}$" --format '{{.ID}}' | head -n 1)"
+    if [[ -n "$cid" ]]; then
+        printf '%s' "$cid"
+        return 0
+    fi
+
+    # 2. Formatted devbox-<name> (e.g. "lab" -> "devbox-lab")
+    local formatted
+    formatted="$(format_devbox_name "$query")"
+    if [[ "$formatted" != "$query" ]]; then
+        cid="$(docker ps "${ps_flags[@]}" --filter "label=devbox.managed=true" --filter "name=^/${formatted}$" --format '{{.ID}}' | head -n 1)"
+        if [[ -n "$cid" ]]; then
+            printf '%s' "$cid"
+            return 0
+        fi
+    fi
+
+    # 3. Container ID prefix (restricted to devbox-managed containers)
+    if [[ "$query" =~ ^[0-9a-fA-F]{4,64}$ ]]; then
+        cid="$(docker ps "${ps_flags[@]}" --filter "label=devbox.managed=true" --filter "id=${query}" --format '{{.ID}}' | head -n 1)"
+        if [[ -n "$cid" ]]; then
+            printf '%s' "$cid"
+            return 0
+        fi
+    fi
+
+    # 4. Match by devbox.hostname label (e.g. "dev-65-24")
+    cid="$(docker ps "${ps_flags[@]}" --filter "label=devbox.managed=true" --filter "label=devbox.hostname=${query}" --format '{{.ID}}' | head -n 1)"
+    printf '%s' "$cid"
+}
+
 find_sole_running_container_id() {
     local ids=()
     local line
@@ -163,6 +204,70 @@ find_sole_running_container_id() {
         return 0
     fi
     return 1
+}
+
+# Resolve a devbox container ID from an optional positional target (name, ID, or workspace dir)
+# and an optional explicit --name filter.
+resolve_target_container() {
+    local target="$1"
+    local name_filter="$2"
+    local running_only="${3:-false}"
+    local allow_sole_fallback="${4:-false}"
+    local qualifier=""
+    [[ "$running_only" == "true" ]] && qualifier="running "
+
+    local cid=""
+    if [[ -n "$name_filter" ]]; then
+        cid="$(find_container_by_name_or_id "$name_filter" "$running_only")"
+        [[ -n "$cid" ]] || die "No ${qualifier}dev container found matching '${name_filter}'. Run 'devbox ls -a' to list containers."
+        printf '%s' "$cid"
+        return 0
+    fi
+
+    if [[ -n "$target" ]]; then
+        if [[ -d "$target" ]]; then
+            local workspace
+            workspace="$(resolve_workspace "$target")"
+            cid="$(find_container_id "$workspace" "$running_only" "")"
+        fi
+        if [[ -z "$cid" ]]; then
+            cid="$(find_container_by_name_or_id "$target" "$running_only")"
+        fi
+        [[ -n "$cid" ]] || die "No ${qualifier}dev container found matching '${target}'. Run 'devbox ls -a' to list containers."
+        printf '%s' "$cid"
+        return 0
+    fi
+
+    local workspace
+    workspace="$(resolve_workspace "$PWD")"
+    cid="$(find_container_id "$workspace" "$running_only" "")"
+    if [[ -z "$cid" && "$allow_sole_fallback" == "true" ]]; then
+        cid="$(find_sole_running_container_id || true)"
+    fi
+    [[ -n "$cid" ]] || die "No ${qualifier}dev container found for ${workspace}. Pass a container name/path or run 'devbox ls'."
+    printf '%s' "$cid"
+}
+
+container_display_name() {
+    local cid="$1"
+    local cname
+    cname="$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's#^/##' || true)"
+    if [[ -n "$cname" ]]; then
+        printf '%s (%s)' "$cname" "$cid"
+    else
+        printf '%s' "$cid"
+    fi
+}
+
+container_workdir() {
+    local cid="$1"
+    local container_ws
+    container_ws="$(docker inspect --format '{{ index .Config.Labels "devbox.workspace" }}' "$cid" 2>/dev/null || true)"
+    if [[ -n "$container_ws" ]]; then
+        printf '/workspaces/%s' "$(basename "$container_ws")"
+    else
+        printf '/workspaces'
+    fi
 }
 
 project_devcontainer_path() {
@@ -858,7 +963,8 @@ cmd_up() {
 }
 
 cmd_exec() {
-    local target_dir="$PWD"
+    local target=""
+    local name_filter=""
     local cmd=()
 
     while [[ $# -gt 0 ]]; do
@@ -868,35 +974,50 @@ cmd_exec() {
                 cmd=("$@")
                 break
                 ;;
+            --name|--hostname)
+                [[ $# -ge 2 ]] || die "$1 requires a value"
+                name_filter="$2"
+                shift 2
+                ;;
+            --name=*|--hostname=*)
+                name_filter="${1#*=}"
+                [[ -n "$name_filter" ]] || die "${1%%=*} requires a value"
+                shift
+                ;;
             -h|--help) usage; exit 0 ;;
             *)
-                if [[ -d "$1" && ${#cmd[@]} -eq 0 ]]; then
-                    target_dir="$1"
-                    shift
-                else
-                    cmd=("$@")
-                    break
+                if [[ -z "$target" && -z "$name_filter" ]]; then
+                    if [[ -d "$1" || -n "$(find_container_by_name_or_id "$1" true)" ]]; then
+                        target="$1"
+                        shift
+                        continue
+                    fi
                 fi
+                cmd=("$@")
+                break
                 ;;
         esac
     done
 
-    [[ ${#cmd[@]} -gt 0 ]] || die "No command specified. Example: devbox exec [dir] -- bash"
+    [[ ${#cmd[@]} -gt 0 ]] || die "No command specified. Example: devbox exec [name|dir] -- bash"
 
-    local workspace
-    workspace="$(resolve_workspace "$target_dir")"
-    find_devcontainer_cli
+    local cid
+    cid="$(resolve_target_container "$target" "$name_filter" true true)"
+    local workdir
+    workdir="$(container_workdir "$cid")"
 
-    local exec_args=(exec --workspace-folder "$workspace" --id-label "devbox.workspace=${workspace}")
-    if ! project_has_devcontainer "$workspace"; then
-        exec_args+=(--override-config "$DEFAULT_TEMPLATE")
+    local exec_flags=(-u dev -w "$workdir")
+    if [[ -t 0 && -t 1 ]]; then
+        exec_flags+=(-it)
+    elif [[ ! -t 0 ]]; then
+        exec_flags+=(-i)
     fi
 
-    "${DEVCONTAINER_CMD[@]}" "${exec_args[@]}" "${cmd[@]}"
+    docker exec "${exec_flags[@]}" "$cid" "${cmd[@]}"
 }
 
 cmd_shell() {
-    local target_dir=""
+    local target=""
     local name_filter=""
 
     while [[ $# -gt 0 ]]; do
@@ -913,41 +1034,19 @@ cmd_shell() {
                 ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for shell: $1" ;;
-            *) target_dir="$1"; shift ;;
+            *) target="$1"; shift ;;
         esac
     done
 
-    local workspace=""
-    if [[ -z "$name_filter" || -n "$target_dir" ]]; then
-        workspace="$(resolve_workspace "${target_dir:-$PWD}")"
-    fi
-
     local cid
-    cid="$(find_container_id "$workspace" true "$name_filter")"
-    if [[ -z "$cid" && -z "$name_filter" && -z "$target_dir" ]]; then
-        cid="$(find_sole_running_container_id || true)"
-    fi
-    if [[ -n "$cid" ]]; then
-        local container_ws
-        container_ws="$(docker inspect --format '{{ index .Config.Labels "devbox.workspace" }}' "$cid" 2>/dev/null || true)"
-        local workdir="/workspaces"
-        if [[ -n "$container_ws" ]]; then
-            workdir="/workspaces/$(basename "$container_ws")"
-        elif [[ -n "$workspace" ]]; then
-            workdir="/workspaces/$(basename "$workspace")"
-        fi
-        docker exec -it -u dev -w "$workdir" "$cid" bash -l
-    else
-        if [[ -n "$name_filter" ]]; then
-            die "No running dev container found with name '$(format_devbox_name "$name_filter")'."
-        else
-            die "No running dev container found for ${workspace}. Run 'devbox ls' or start one with: devbox up ${workspace}"
-        fi
-    fi
+    cid="$(resolve_target_container "$target" "$name_filter" true true)"
+    local workdir
+    workdir="$(container_workdir "$cid")"
+    docker exec -it -u dev -w "$workdir" "$cid" bash -l
 }
 
 cmd_status() {
-    local target_dir=""
+    local target=""
     local name_filter=""
 
     while [[ $# -gt 0 ]]; do
@@ -964,27 +1063,12 @@ cmd_status() {
                 ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for status: $1" ;;
-            *) target_dir="$1"; shift ;;
+            *) target="$1"; shift ;;
         esac
     done
 
-    local workspace=""
-    if [[ -z "$name_filter" || -n "$target_dir" ]]; then
-        workspace="$(resolve_workspace "${target_dir:-$PWD}")"
-    fi
-
     local cid
-    cid="$(find_container_id "$workspace" false "$name_filter")"
-    if [[ -z "$cid" && -z "$name_filter" && -z "$target_dir" ]]; then
-        cid="$(find_sole_running_container_id || true)"
-    fi
-    if [[ -z "$cid" ]]; then
-        if [[ -n "$name_filter" ]]; then
-            die "No dev container found with name '$(format_devbox_name "$name_filter")'."
-        else
-            die "No dev container found for ${workspace}. Run 'devbox ls' or pass --name <name>."
-        fi
-    fi
+    cid="$(resolve_target_container "$target" "$name_filter" false true)"
 
     local cname chost
     cname="$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's#^/##')"
@@ -995,7 +1079,7 @@ cmd_status() {
 }
 
 cmd_logs() {
-    local target_dir=""
+    local target=""
     local name_filter=""
     local follow=false
 
@@ -1014,27 +1098,12 @@ cmd_logs() {
             -f|--follow) follow=true; shift ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for logs: $1" ;;
-            *) target_dir="$1"; shift ;;
+            *) target="$1"; shift ;;
         esac
     done
 
-    local workspace=""
-    if [[ -z "$name_filter" || -n "$target_dir" ]]; then
-        workspace="$(resolve_workspace "${target_dir:-$PWD}")"
-    fi
-
     local cid
-    cid="$(find_container_id "$workspace" false "$name_filter")"
-    if [[ -z "$cid" && -z "$name_filter" && -z "$target_dir" ]]; then
-        cid="$(find_sole_running_container_id || true)"
-    fi
-    if [[ -z "$cid" ]]; then
-        if [[ -n "$name_filter" ]]; then
-            die "No dev container found with name '$(format_devbox_name "$name_filter")'."
-        else
-            die "No dev container found for ${workspace}. Run 'devbox ls' or pass --name <name>."
-        fi
-    fi
+    cid="$(resolve_target_container "$target" "$name_filter" false true)"
 
     if [[ "$follow" == "true" ]]; then
         docker exec -u dev "$cid" rex --autostart=false server logs --follow
@@ -1044,7 +1113,7 @@ cmd_logs() {
 }
 
 cmd_stop() {
-    local target_dir=""
+    local target=""
     local name_filter=""
 
     while [[ $# -gt 0 ]]; do
@@ -1061,37 +1130,24 @@ cmd_stop() {
                 ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for stop: $1" ;;
-            *) target_dir="$1"; shift ;;
+            *) target="$1"; shift ;;
         esac
     done
 
-    local workspace=""
-    if [[ -z "$name_filter" || -n "$target_dir" ]]; then
-        workspace="$(resolve_workspace "${target_dir:-$PWD}")"
-    fi
-
     local cid
-    cid="$(find_container_id "$workspace" false "$name_filter")"
-    if [[ -z "$cid" && -z "$name_filter" && -z "$target_dir" ]]; then
-        cid="$(find_sole_running_container_id || true)"
-    fi
-    if [[ -z "$cid" ]]; then
-        if [[ -n "$name_filter" ]]; then
-            die "No dev container found with name '$(format_devbox_name "$name_filter")'."
-        else
-            die "No dev container found for ${workspace}. Run 'devbox ls' or pass --name <name>."
-        fi
-    fi
+    cid="$(resolve_target_container "$target" "$name_filter" false false)"
+    local label
+    label="$(container_display_name "$cid")"
 
-    log "Stopping Rex server inside container ${cid}..."
+    log "Stopping Rex server inside container ${label}..."
     docker exec -u dev "$cid" rex --autostart=false server stop >/dev/null 2>&1 || true
-    log "Stopping container ${cid}..."
+    log "Stopping container ${label}..."
     docker stop "$cid" >/dev/null
     log "Stopped."
 }
 
 cmd_rm() {
-    local target_dir=""
+    local target=""
     local name_filter=""
 
     while [[ $# -gt 0 ]]; do
@@ -1108,31 +1164,18 @@ cmd_rm() {
                 ;;
             -h|--help) usage; exit 0 ;;
             -*) die "Unknown option for rm: $1" ;;
-            *) target_dir="$1"; shift ;;
+            *) target="$1"; shift ;;
         esac
     done
 
-    local workspace=""
-    if [[ -z "$name_filter" || -n "$target_dir" ]]; then
-        workspace="$(resolve_workspace "${target_dir:-$PWD}")"
-    fi
-
     local cid
-    cid="$(find_container_id "$workspace" false "$name_filter")"
-    if [[ -z "$cid" && -z "$name_filter" && -z "$target_dir" ]]; then
-        cid="$(find_sole_running_container_id || true)"
-    fi
-    if [[ -z "$cid" ]]; then
-        if [[ -n "$name_filter" ]]; then
-            die "No dev container found with name '$(format_devbox_name "$name_filter")'."
-        else
-            die "No dev container found for ${workspace}. Run 'devbox ls' or pass --name <name>."
-        fi
-    fi
+    cid="$(resolve_target_container "$target" "$name_filter" false false)"
+    local label
+    label="$(container_display_name "$cid")"
 
-    log "Stopping Rex server inside container ${cid}..."
+    log "Stopping Rex server inside container ${label}..."
     docker exec -u dev "$cid" rex --autostart=false server stop >/dev/null 2>&1 || true
-    log "Removing container ${cid}..."
+    log "Removing container ${label}..."
     docker rm -f "$cid" >/dev/null
     log "Removed."
 }

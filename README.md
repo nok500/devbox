@@ -186,12 +186,12 @@ By default (`SYNC_AGENT_CONFIGS=true`), `devbox up` mounts your existing host ag
 ### Local shell, logs, and lifecycle
 
 ```bash
-devbox shell ~/path/to/my-project         # Open bash inside the container (or --name <name>)
-devbox exec ~/path/to/my-project -- git status
-devbox logs ~/path/to/my-project -f       # Follow Rex server logs (or --name <name>)
+devbox shell devbox-my-project            # Open bash by name, ID, or project path
+devbox exec devbox-my-project -- git status
+devbox logs devbox-my-project -f          # Follow Rex server logs
 devbox ls                                 # List running devbox containers (-a includes stopped)
-devbox stop ~/path/to/my-project          # Gracefully stop Rex + container (or --name <name>)
-devbox rm ~/path/to/my-project            # Stop and delete the container (or --name <name>)
+devbox stop devbox-my-project             # Gracefully stop Rex + container
+devbox rm devbox-my-project               # Stop and delete the container
 ```
 
 ### Optional: Per-project `.devcontainer/devcontainer.json`
