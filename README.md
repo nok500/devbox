@@ -197,6 +197,26 @@ devbox stop devbox-my-project             # Gracefully stop Rex + container
 devbox rm devbox-my-project               # Stop and delete the container
 ```
 
+### Optional: Mounting Extra Host Paths (`.env` / `.env.devbox`)
+
+If a project needs access to additional local host paths (for example, SDKs, shared libraries, datasets, or local toolchains referenced in the project's `AGENTS.md`), add them to `DEVBOX_EXTRA_MOUNTS` in `.env` (for all containers) or in `<project>/.env.devbox` (for a single project):
+
+```bash
+# Space-separated specs (read-only by default; use :rw for read-write):
+#   /host/path                     -> /host/path (ro)
+#   /host/path:rw                  -> /host/path (rw)
+#   /host/path:/container/path     -> /container/path (ro)
+#   /host/path:/container/path:rw  -> /container/path (rw)
+DEVBOX_EXTRA_MOUNTS="$HOME/sdk:/opt/sdk:ro ../shared-lib:/workspaces/shared-lib:ro"
+```
+
+- Relative host paths are resolved against the project workspace, and `~` expands to your host `$HOME`.
+- **Applying changes to a running devbox**: Docker cannot attach new bind mounts to an already-running container. After adding or updating `DEVBOX_EXTRA_MOUNTS`, recreate the container with:
+  ```bash
+  devbox up ~/path/to/my-project --rebuild
+  ```
+- **Live toolchain / `$PATH` updates (no rebuild needed)**: If a project only needs extra CLI tools or runtime versions inside the container (not host paths), you can install them live via `mise use` or append `export PATH=...` entries to `~/.local/state/devbox/env.sh` inside the container, which takes effect in every new shell / Rex pane immediately.
+
 ### Optional: Per-project `.devcontainer/devcontainer.json`
 
 If a project needs custom ports, mounts, or VS Code extensions, scaffold a local `containers.dev` config into it:

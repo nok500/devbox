@@ -88,6 +88,7 @@ load_config() {
     OPENCODE_CONFIG_DIR="${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/opencode}"
     OPENCODE_DATA_DIR="${OPENCODE_DATA_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/opencode}"
     DEVBOX_PASSTHROUGH_ENV="${DEVBOX_PASSTHROUGH_ENV:-}"
+    DEVBOX_EXTRA_MOUNTS="${DEVBOX_EXTRA_MOUNTS:-}"
 }
 
 resolve_workspace() {
@@ -1069,6 +1070,70 @@ cmd_up() {
             log "Mounting host OpenCode auth dir read-only (${OPENCODE_DATA_DIR})"
             extra_mounts+=("source=${OPENCODE_DATA_DIR},target=/run/devbox-host-config/opencode-data,type=bind,readonly")
         fi
+    fi
+
+    # Mount extra host paths configured via DEVBOX_EXTRA_MOUNTS in .env or <project>/.env.devbox
+    if [[ -n "${DEVBOX_EXTRA_MOUNTS:-}" ]]; then
+        local parsed_mounts
+        parsed_mounts="$(python3 - "$DEVBOX_EXTRA_MOUNTS" "$workspace" <<'PY'
+import os
+import shlex
+import sys
+
+raw = sys.argv[1]
+workspace = sys.argv[2]
+
+try:
+    specs = shlex.split(raw)
+except ValueError as exc:
+    print(f"[devbox] ERROR: Invalid DEVBOX_EXTRA_MOUNTS syntax: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+for spec in specs:
+    parts = spec.split(":")
+    if len(parts) == 1:
+        src, dst, mode = parts[0], "", "ro"
+    elif len(parts) == 2:
+        if parts[1] in ("ro", "rw"):
+            src, dst, mode = parts[0], "", parts[1]
+        else:
+            src, dst, mode = parts[0], parts[1], "ro"
+    elif len(parts) == 3:
+        src, dst, mode = parts[0], parts[1], parts[2] or "ro"
+    else:
+        print(f"[devbox] ERROR: Invalid DEVBOX_EXTRA_MOUNTS entry '{spec}' (expected src[:dst][:ro|rw])", file=sys.stderr)
+        sys.exit(1)
+
+    if mode not in ("ro", "rw"):
+        print(f"[devbox] ERROR: Invalid mount mode '{mode}' in '{spec}' (expected 'ro' or 'rw')", file=sys.stderr)
+        sys.exit(1)
+
+    src = os.path.expanduser(src)
+    if not os.path.isabs(src):
+        src = os.path.normpath(os.path.join(workspace, src))
+
+    if not dst:
+        dst = src
+    if not os.path.isabs(dst):
+        print(f"[devbox] ERROR: Container mount target must be absolute in '{spec}': {dst}", file=sys.stderr)
+        sys.exit(1)
+
+    if not os.path.exists(src):
+        print(f"[devbox] WARNING: Extra mount host path does not exist, skipping: {src}", file=sys.stderr)
+        continue
+
+    mount = f"source={src},target={dst},type=bind"
+    if mode == "ro":
+        mount += ",readonly"
+    print(f"{src}\t{dst}\t{mode}\t{mount}")
+PY
+)"
+        local m_src m_dst m_mode m_spec
+        while IFS=$'\t' read -r m_src m_dst m_mode m_spec; do
+            [[ -n "$m_spec" ]] || continue
+            log "Mounting extra host path (${m_mode}): ${m_src} -> ${m_dst}"
+            extra_mounts+=("$m_spec")
+        done <<< "$parsed_mounts"
     fi
 
     # Forward explicitly whitelisted provider / MCP env vars from host or .env
