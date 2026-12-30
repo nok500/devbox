@@ -47,7 +47,7 @@ Commands:
   logs [name|dir] [-f|--follow]  Show Rex server logs inside the container
   stop [name|dir]                Gracefully stop Rex and the dev container
   rm [name|dir]                  Stop and remove the dev container
-  ls [-a|--all]                  List running devbox containers (-a includes stopped)
+  ls                             List devbox containers in any state (running and stopped)
   doctor                         Check Docker, devcontainer CLI, .env, and base image
 
 Examples:
@@ -1401,21 +1401,15 @@ cmd_rm() {
 }
 
 cmd_ls() {
-    local show_all=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -a|--all) show_all=true; shift ;;
+            -a|--all) shift ;; # accepted for compatibility; all states are shown by default
             -h|--help) usage; exit 0 ;;
             *) die "Unknown option for ls: $1" ;;
         esac
     done
 
-    local ps_args=()
-    if [[ "$show_all" == "true" ]]; then
-        ps_args+=(-a)
-    fi
-
-    docker ps "${ps_args[@]}" \
+    docker ps -a \
         --filter "label=devbox.managed=true" \
         --format 'table {{.Names}}\t{{.ID}}\t{{.Status}}\t{{.Label "devbox.hostname"}}\t{{.Label "devbox.workspace"}}'
 }
