@@ -227,6 +227,8 @@ impl BottomView {
 
 /// The image picker popup offered when starting `up`.
 pub struct ImagePickView {
+    /// Workspace path the `up` will target (highlighted row, or an fzf pick).
+    pub path: String,
     pub images: Vec<DevboxImage>,
     pub cursor: usize,
 }
@@ -296,6 +298,9 @@ pub struct App {
     /// Set by key handling, consumed by the event loop where the terminal
     /// is available for suspending it around the child process.
     pending_exec: Option<ExecSpec>,
+    /// Set by the `o` key (fzf path picker); consumed by the event loop,
+    /// which suspends the terminal around it.
+    pending_path_pick: bool,
     tx: mpsc::Sender<Outcome>,
     rx: mpsc::Receiver<Outcome>,
 }
@@ -326,6 +331,7 @@ impl App {
             prune: None,
             cli_path,
             pending_exec: None,
+            pending_path_pick: false,
             tx,
             rx,
         }
@@ -577,12 +583,20 @@ impl App {
 
     /// Open the image picker for the highlighted workspace (the `up` flow).
     fn begin_up(&mut self) {
-        if self.top.current().is_none() {
+        let Some(ws) = self.top.current() else {
             return;
-        }
+        };
+        let path = ws.path.clone();
+        self.open_image_pick(path);
+    }
+
+    /// Open the image picker for `path` (shared by the highlighted row and
+    /// the fzf path pick); confirms into `start_up(path, image)`.
+    fn open_image_pick(&mut self, path: String) {
         match images::available(&self.cli_path) {
             Ok(imgs) => {
                 self.image_pick = Some(ImagePickView {
+                    path,
                     images: imgs,
                     cursor: 0,
                 });
@@ -642,10 +656,7 @@ impl App {
         let Some(img) = pick.images.get(pick.cursor) else {
             return;
         };
-        let Some(ws) = self.top.current() else {
-            return;
-        };
-        let path = ws.path.clone();
+        let path = pick.path.clone();
         let reference = img.reference.clone();
         self.image_pick = None;
         self.start_up(path, reference);
@@ -814,6 +825,8 @@ impl App {
                 self.top_phase = TopPhase::Filter;
             }
             KeyCode::Enter | KeyCode::Char('u') => self.begin_up(),
+            // Pick any directory under $HOME with fzf, then up from it.
+            KeyCode::Char('o') => self.pending_path_pick = true,
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             _ => {}
         }
@@ -1233,6 +1246,142 @@ impl App {
         Ok(())
     }
 
+    /// Suspend the TUI and run an fzf path picker over `$HOME` (depth 4,
+    /// noise dirs pruned), then open the image picker for the chosen
+    /// directory. fzf owns the terminal while picking: its stdin is the
+    /// find pipe, so it reads keys from /dev/tty and draws its UI there;
+    /// only its stdout - the selected path - is captured. Paths outside
+    /// `$HOME` are the CLI's job (`devbox up <path>`).
+    fn suspend_path_pick(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+    ) -> std::io::Result<()> {
+        // Pre-probe fzf before suspending: without it there is no picker,
+        // and the error points at the CLI fallback instead.
+        let fzf_ok = std::process::Command::new("fzf")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !fzf_ok {
+            self.status = None;
+            self.status_set_at = None;
+            self.error = Some(
+                "fzf not found - install it, or use: devbox up <path>".to_string(),
+            );
+            self.error_kind = ErrorKind::Action;
+            return Ok(());
+        }
+
+        // Same SIGINT isolation + terminal suspend as suspend_exec: while
+        // fzf owns the terminal in canonical mode, Ctrl-C signals the whole
+        // foreground process group - including this TUI. fzf resets the
+        // disposition in pre_exec below (and cancels its picker on ^C).
+        #[cfg(unix)]
+        let saved_sigint = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+
+        crossterm::terminal::disable_raw_mode()?;
+        crossterm::execute!(
+            std::io::stdout(),
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+            crossterm::cursor::MoveTo(0, 0),
+            crossterm::cursor::Show,
+        )?;
+        std::io::stdout().flush()?;
+
+        // Candidate dirs under $HOME, depth 4, noise pruned. find streams
+        // into fzf (the picker UI appears immediately); {q} in the preview
+        // quotes the selected path for the shell.
+        let root = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let script = concat!(
+            r#"find "$DEVBOX_FZF_ROOT" -maxdepth 4 "#,
+            r#"\( -name '.*' -o -name node_modules -o -name target -o -name vendor -o -name __pycache__ \) -prune "#,
+            r#"-o -type d -print | "#,
+            r#"fzf --height=40% --reverse --prompt='devbox path> ' "#,
+            r#"--preview='ls -1 {q} 2>/dev/null | head -50'"#,
+        );
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg("-c").arg(script);
+        cmd.env("DEVBOX_FZF_ROOT", root);
+        cmd.stdin(std::process::Stdio::inherit());
+        cmd.stderr(std::process::Stdio::inherit());
+        cmd.stdout(std::process::Stdio::piped());
+        // SAFETY: the closure only calls async-signal-safe functions
+        // (signal, sigemptyset, sigaddset, sigprocmask), as required when
+        // running after fork() in a multi-threaded process.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGINT);
+                libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                // Restore the terminal before reporting the failure.
+                crossterm::terminal::enable_raw_mode()?;
+                crossterm::execute!(
+                    std::io::stdout(),
+                    crossterm::terminal::EnterAlternateScreen
+                )?;
+                std::io::stdout().flush()?;
+                #[cfg(unix)]
+                unsafe {
+                    libc::signal(libc::SIGINT, saved_sigint);
+                }
+                self.error = Some(format!("failed to start path picker: {err}"));
+                self.error_kind = ErrorKind::Action;
+                return Ok(());
+            }
+        };
+        let status = child.wait();
+        // The selection: the single line fzf wrote to its stdout.
+        let mut picked = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = std::io::Read::read_to_string(&mut stdout, &mut picked);
+        }
+
+        // Always restore the terminal, even if the child failed to run.
+        crossterm::terminal::enable_raw_mode()?;
+        crossterm::execute!(
+            std::io::stdout(),
+            crossterm::terminal::EnterAlternateScreen
+        )?;
+        std::io::stdout().flush()?;
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGINT, saved_sigint);
+        }
+
+        // Reset ratatui's back buffer so the next draw repaints everything.
+        terminal.clear()?;
+
+        // Cancel (esc, empty selection, failed find): stay on Browse.
+        let path = picked.trim();
+        let ok = match &status {
+            Ok(s) => s.success(),
+            Err(_) => false,
+        };
+        if ok && !path.is_empty() {
+            if std::path::Path::new(path).is_dir() {
+                self.open_image_pick(path.to_string());
+            } else {
+                self.error = Some(format!("not a directory: {path}"));
+                self.error_kind = ErrorKind::Action;
+            }
+        }
+        status?;
+        Ok(())
+    }
+
     pub fn run(&mut self, terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
         loop {
             self.expire_status();
@@ -1242,9 +1391,13 @@ impl App {
                 return Ok(());
             }
             self.drain_outcomes();
-            // Actions that hand the terminal to the bash CLI (shell/logs)
-            // were queued by key handling; run them here, where the terminal
-            // is available.
+            // Actions that hand the terminal to a child process (shell/logs,
+            // the fzf path picker) were queued by key handling; run them
+            // here, where the terminal is available for suspending.
+            if self.pending_path_pick {
+                self.pending_path_pick = false;
+                self.suspend_path_pick(terminal)?;
+            }
             if let Some(spec) = self.pending_exec.take() {
                 self.suspend_exec(terminal, &spec)?;
             }

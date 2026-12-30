@@ -194,22 +194,8 @@ fn render_workspace_list(
 }
 
 fn workspace_line(ws: &Workspace, cursor: bool) -> Line<'static> {
+    // Path only: container state is owned by the devboxes (bottom) pane.
     let mut spans = vec![Span::styled(format!(" {}", ws.path), Style::new())];
-    match ws.state() {
-        Some(state) => {
-            spans.push(Span::styled(format!("  {state}"), state_style(state)));
-            if let Some(c) = &ws.container {
-                spans.push(Span::styled(
-                    format!("  {}", c.name),
-                    Style::new().fg(Color::DarkGray),
-                ));
-            }
-        }
-        None => spans.push(Span::styled(
-            "  no container",
-            Style::new().fg(Color::DarkGray),
-        )),
-    }
     if ws.source == Source::Cwd {
         spans.push(Span::styled(
             "  (current)",
@@ -456,10 +442,13 @@ fn devbox_line(c: &Container, cursor: bool) -> Line<'static> {
 fn image_pick_lines(pick: &ImagePickView) -> Vec<Line<'static>> {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let dim = Style::new().fg(Color::DarkGray);
-    let mut lines = vec![Line::from(Span::styled(
-        "Start devbox with image:",
-        bold,
-    ))];
+    let mut lines = vec![
+        Line::from(Span::styled("Start devbox with image:", bold)),
+        Line::from(Span::styled(
+            format!(" path: {}", trunc(&pick.path, 56)),
+            dim,
+        )),
+    ];
     for (i, img) in pick.images.iter().enumerate() {
         let selected = i == pick.cursor;
         let label_style = if selected {
@@ -605,7 +594,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 }
             }
             TopPhase::Browse | TopPhase::ImagePick => {
-                " tab: panes | j/k: move | enter/u: up | /: filter | q: quit "
+                " tab: panes | j/k: move | enter/u: up | o: path | /: filter | q: quit "
             }
         }
     } else if app.focus == Pane::Images {

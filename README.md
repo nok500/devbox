@@ -216,7 +216,8 @@ devbox prune                              # Interactive menu: remove leftovers
 Running `devbox` with no arguments in an interactive terminal opens a ratatui
 TUI with three stacked panes:
 
-1. **Workspaces (top, 50%)** — start a devbox from any workspace. Your current
+1. **Workspaces (top, 50%)** — start a devbox from any workspace. Rows are
+   paths only (container state lives in the bottom pane). Your current
    directory is the implicit `up` target (pinned first, marked `(current)`),
    merged with two other sources and deduplicated by path:
    - **Labeled workspaces** — containers carrying the `devbox.workspace` label.
@@ -247,6 +248,14 @@ run is captured and streamed in a console pane — the terminal is never
 suspended — and when it finishes, the Tailscale name/URL/connect summary is
 shown. `a` attaches (`devbox shell`), `enter`/`q` returns to the list.
 `ctrl-c` during a running `up` quits the TUI and stops the startup.
+
+`o` starts a devbox from a **different path**: it suspends the TUI and runs
+an [fzf](https://github.com/junegunn/fzf) picker over the directories under
+`$HOME` (depth 4, with `.*`, `node_modules`, `target`, `vendor`, and
+`__pycache__` pruned; a live `ls` preview). Picking a directory opens the
+image picker for it; `esc`/cancel returns to the list. Requires `fzf` on
+`PATH` — for paths outside `$HOME` (or without fzf), use the CLI directly:
+`devbox up <path>`.
 
 **Container actions** (bottom pane) — `enter` opens an action menu for the
 selected container; offered actions depend on its state:

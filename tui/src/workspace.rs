@@ -1,6 +1,6 @@
 //! Workspace list for the TUI's top pane.
 //!
-//! Merges three sources into one pickable list of workspaces:
+//! Merges three sources into one pickable list of workspace paths:
 //!
 //! 1. the current working directory (pinned first - the implicit `up`
 //!    target when `devbox` is run with no arguments),
@@ -9,11 +9,12 @@
 //! 3. the recents file written by the bash CLI (`cmd_up`):
 //!    `${XDG_STATE_HOME:-~/.local/state}/devbox/recents`.
 //!
+//! Rows are paths only: container state lives in the bottom (devboxes)
+//! pane, and starting a devbox from a path the list does not know about
+//! goes through the fzf path picker (also in `app.rs`).
+//!
 //! Includes a small subsequence fuzzy filter (opened with `/`) modelled on
 //! fzf's scoring: consecutive and word-boundary matches score higher.
-//!
-//! Starting a devbox from a workspace (the up-console flow) lives in
-//! `app.rs`; this module is the list + filter only.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -31,19 +32,11 @@ pub enum Source {
     Recents,
 }
 
-/// One workspace row.
+/// One workspace row: a path and where it came from.
 #[derive(Debug, Clone)]
 pub struct Workspace {
     pub path: String,
     pub source: Source,
-    /// The devbox container for this workspace, when one exists.
-    pub container: Option<Container>,
-}
-
-impl Workspace {
-    pub fn state(&self) -> Option<&str> {
-        self.container.as_ref().map(|c| c.state.as_str())
-    }
 }
 
 /// Subsequence fuzzy match with scoring, case-insensitive.
@@ -122,8 +115,8 @@ pub fn build(containers: &[Container]) -> Vec<Workspace> {
 }
 
 /// Pure merge (unit-testable): cwd first, then label workspaces (container
-/// order), then recents; deduplicated by path; containers attached by
-/// workspace path.
+/// order), then recents; deduplicated by path. Containers only contribute
+/// their workspace paths - state is shown in the devboxes pane.
 pub fn merge(cwd: Option<&str>, containers: &[Container], recents: &[String]) -> Vec<Workspace> {
     let mut out: Vec<Workspace> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -134,7 +127,6 @@ pub fn merge(cwd: Option<&str>, containers: &[Container], recents: &[String]) ->
             out.push(Workspace {
                 path: cwd.to_string(),
                 source: Source::Cwd,
-                container: None,
             });
         }
     }
@@ -148,7 +140,6 @@ pub fn merge(cwd: Option<&str>, containers: &[Container], recents: &[String]) ->
             out.push(Workspace {
                 path: c.workspace.clone(),
                 source: Source::Labels,
-                container: None,
             });
         }
     }
@@ -159,15 +150,10 @@ pub fn merge(cwd: Option<&str>, containers: &[Container], recents: &[String]) ->
             out.push(Workspace {
                 path: path.clone(),
                 source: Source::Recents,
-                container: None,
             });
         }
     }
 
-    // Attach containers by workspace path.
-    for ws in &mut out {
-        ws.container = containers.iter().find(|c| c.workspace == ws.path).cloned();
-    }
     out
 }
 
@@ -306,11 +292,10 @@ mod tests {
         }
     }
 
-    fn ws(path: &str, source: Source, container: Option<Container>) -> Workspace {
+    fn ws(path: &str, source: Source) -> Workspace {
         Workspace {
             path: path.to_string(),
             source,
-            container,
         }
     }
 
@@ -348,11 +333,6 @@ mod tests {
         assert_eq!(merged[0].source, Source::Cwd);
         assert_eq!(merged[1].source, Source::Labels);
         assert_eq!(merged[3].source, Source::Recents);
-        // Containers attach by workspace path; cwd has none.
-        assert!(merged[0].container.is_none());
-        let a = merged.iter().find(|w| w.path == "/ws/a").unwrap();
-        assert_eq!(a.container.as_ref().unwrap().name, "devbox-a");
-        assert_eq!(a.state(), Some("running"));
     }
 
     #[test]
@@ -361,17 +341,15 @@ mod tests {
         let merged = merge(Some("/ws/a"), &containers, &["/ws/a".to_string()]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].source, Source::Cwd);
-        // The container still attaches to the cwd entry.
-        assert_eq!(merged[0].state(), Some("running"));
     }
 
     #[test]
     fn filter_keeps_focus_and_sorts_by_score() {
         let mut view = WorkspaceList::new();
         view.items = vec![
-            ws("/home/user/projects/lang", Source::Recents, None),
-            ws("/home/user/projects/laundry", Source::Labels, None),
-            ws("/other/lang", Source::Recents, None),
+            ws("/home/user/projects/lang", Source::Recents),
+            ws("/home/user/projects/laundry", Source::Labels),
+            ws("/other/lang", Source::Recents),
         ];
         view.cursor = 1; // laundry
         view.enter_filter();
