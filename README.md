@@ -44,8 +44,9 @@ Every container boots with:
 │   └── src/
 │       ├── main.rs                                # Entry point: panic-safe terminal setup
 │       ├── app.rs                                 # App state, keybindings, background actions
-│       ├── docker.rs                              # docker CLI data layer (labels, ps, start/stop)
-│       └── ui.rs                                  # ratatui rendering (container table, footer)
+│       ├── docker.rs                              # docker CLI data layer (labels, ps, start/stop, prune)
+│       ├── prune.rs                               # Prune flow: collect, plan, execute (mirrors bash devbox prune)
+│       └── ui.rs                                  # ratatui rendering (container table, prune views, footer)
 └── bin/
     └── devbox                                     # CLI launcher wrapping @devcontainers/cli
 ```
@@ -216,8 +217,24 @@ devbox tui                                 # launch the dashboard
 
 Shows every devbox container (name, state, status, image, workspace) with live
 refresh; `j`/`k` (or arrows) to move, `s`/`enter` to start/stop the selected
-container, `q` to quit. The binary is looked up at
-`tui/target/release/devbox-tui`, then on `PATH`, or via `$DEVBOX_TUI_BIN`.
+container, `p` to open the interactive prune flow, `q` to quit. The binary is
+looked up at `tui/target/release/devbox-tui`, then on `PATH`, or via
+`$DEVBOX_TUI_BIN`.
+
+### Prune flow (`p` in the dashboard)
+
+Same semantics as `devbox prune`, but as a visual multi-select instead of a
+category menu: stopped devbox containers, volumes attached only to stopped
+devbox containers, and stale `vsc-*` build images are listed as candidates.
+
+- `j`/`k` (or arrows) to move, `space` to toggle an item, `a` to toggle all.
+- `enter` builds the removal plan and shows it for review; selecting a volume
+  or a full image removal automatically pulls in the stopped containers that
+  own it (marked `*` in the plan), and removing a container sweeps its volumes
+  when nothing that stays references them.
+- `y`/`enter` executes the plan (containers → volumes → images), `n`/`esc`
+  goes back; the results popup offers `enter`/`r` to rescan or `q` to return
+  to the dashboard. `ctrl-c` quits from anywhere.
 
 ### Optional: Mounting Extra Host Paths (`.env` / `.env.devbox`)
 

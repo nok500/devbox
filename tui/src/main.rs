@@ -1,5 +1,6 @@
 mod app;
 mod docker;
+mod prune;
 mod ui;
 
 use app::App;

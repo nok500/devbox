@@ -4,17 +4,30 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use crate::docker::{self, Container};
+use crate::prune::{self, Phase, PruneView};
 use crate::ui;
 
-/// Outcome of a background docker action (start/stop), reported to the UI.
+/// Outcome of a background docker action, reported to the UI.
 pub enum Outcome {
     Ok(String),
     Err(String),
+    /// Prune candidate collection finished (background thread).
+    PruneItems(Result<Vec<prune::Item>, String>),
+    /// Prune plan execution finished (background thread).
+    PruneDone(Vec<prune::PruneResult>),
 }
 
 /// How long a success message (e.g. "Started foo") stays in the footer
 /// before it is replaced by the default keybinding hint.
 const STATUS_TTL: Duration = Duration::from_secs(3);
+
+/// Origin of the current footer error: list errors clear on the next
+/// successful refresh, action errors persist until the next outcome.
+#[derive(Clone, Copy, PartialEq)]
+enum ErrorKind {
+    List,
+    Action,
+}
 
 pub struct App {
     pub containers: Vec<Container>,
@@ -27,7 +40,10 @@ pub struct App {
     pub pending: Option<String>,
     /// Error message (docker failure or action failure) shown in the footer.
     pub error: Option<String>,
+    error_kind: ErrorKind,
     pub should_quit: bool,
+    /// Some while the prune view is open.
+    pub prune: Option<PruneView>,
     tx: mpsc::Sender<Outcome>,
     rx: mpsc::Receiver<Outcome>,
 }
@@ -42,7 +58,9 @@ impl App {
             status_set_at: None,
             pending: None,
             error: None,
+            error_kind: ErrorKind::List,
             should_quit: false,
+            prune: None,
             tx,
             rx,
         }
@@ -54,16 +72,21 @@ impl App {
         match docker::list() {
             Ok(containers) => {
                 self.containers = containers;
-                self.error = None;
-                let len = self.containers.len();
-                if len == 0 {
-                    self.selected = None;
-                } else {
-                    let idx = self.selected.unwrap_or(0).min(len - 1);
-                    self.selected = Some(idx);
+                if self.error_kind == ErrorKind::List {
+                    self.error = None;
                 }
             }
-            Err(err) => self.error = Some(err),
+            Err(err) => {
+                self.error = Some(err);
+                self.error_kind = ErrorKind::List;
+            }
+        }
+        let len = self.containers.len();
+        if len == 0 {
+            self.selected = None;
+        } else {
+            let idx = self.selected.unwrap_or(0).min(len - 1);
+            self.selected = Some(idx);
         }
     }
 
@@ -80,6 +103,29 @@ impl App {
                     self.status = None;
                     self.status_set_at = None;
                     self.error = Some(msg);
+                    self.error_kind = ErrorKind::Action;
+                }
+                Outcome::PruneItems(Ok(items)) => {
+                    if let Some(pv) = &mut self.prune {
+                        pv.items = items;
+                        pv.cursor = 0;
+                        pv.scroll = 0;
+                        pv.phase = Phase::Selecting;
+                        self.error = None;
+                    }
+                }
+                Outcome::PruneItems(Err(err)) => {
+                    if let Some(pv) = &mut self.prune {
+                        pv.phase = Phase::Selecting;
+                    }
+                    self.error = Some(err);
+                    self.error_kind = ErrorKind::Action;
+                }
+                Outcome::PruneDone(results) => {
+                    if let Some(pv) = &mut self.prune {
+                        pv.results = results;
+                        pv.phase = Phase::Done;
+                    }
                 }
             }
             self.refresh();
@@ -137,6 +183,7 @@ impl App {
         };
         let id = container.id.clone();
         let name = container.name.clone();
+        self.error = None;
         self.pending = Some(format!("{verb}ing {name}..."));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -148,14 +195,126 @@ impl App {
         });
     }
 
+    // --- prune view ---------------------------------------------------------
+
+    fn open_prune(&mut self) {
+        self.prune = Some(PruneView::loading());
+        self.error = None;
+        self.spawn_prune_collect();
+    }
+
+    fn spawn_prune_collect(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let outcome = match prune::collect() {
+                Ok(items) => Outcome::PruneItems(Ok(items)),
+                Err(err) => Outcome::PruneItems(Err(err)),
+            };
+            let _ = tx.send(outcome);
+        });
+    }
+
     pub fn on_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
+        if self.prune.is_some() {
+            self.on_prune_key(code);
+            return;
+        }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => self.should_quit = true,
             KeyCode::Char('j') | KeyCode::Down => self.move_down(),
             KeyCode::Char('k') | KeyCode::Up => self.move_up(),
             KeyCode::Char('s') | KeyCode::Enter => self.toggle(),
+            KeyCode::Char('p') => self.open_prune(),
             _ => {}
+        }
+    }
+
+    fn on_prune_key(&mut self, code: KeyCode) {
+        let phase = match &self.prune {
+            Some(pv) => pv.phase,
+            None => return,
+        };
+        // Flags let us leave the view borrow before touching the rest of App.
+        let mut close = false;
+        let mut execute = false;
+        let mut rescan = false;
+        let mut nothing_selected = false;
+        if let Some(pv) = &mut self.prune {
+            match phase {
+                Phase::Loading | Phase::Executing => {} // busy; ctrl-c still quits
+                Phase::Selecting => match code {
+                    KeyCode::Char('j') | KeyCode::Down => pv.move_down(),
+                    KeyCode::Char('k') | KeyCode::Up => pv.move_up(),
+                    KeyCode::Char(' ') => pv.toggle_cursor(),
+                    KeyCode::Char('a') => pv.toggle_all(),
+                    KeyCode::Enter => {
+                        if pv.selected_count() == 0 {
+                            nothing_selected = true;
+                        } else {
+                            // Plan building is pure over the collected
+                            // snapshot, so it runs synchronously here.
+                            let plan = prune::build_plan(&pv.items);
+                            pv.plan = Some(plan);
+                            pv.phase = Phase::Confirming;
+                        }
+                    }
+                    KeyCode::Char('q') | KeyCode::Esc => close = true,
+                    _ => {}
+                },
+                Phase::Confirming => match code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        execute = pv.plan.is_some();
+                        if execute {
+                            pv.phase = Phase::Executing;
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                        pv.plan = None;
+                        pv.phase = Phase::Selecting;
+                    }
+                    _ => {}
+                },
+                Phase::Done => match code {
+                    KeyCode::Enter | KeyCode::Char('r') => rescan = true,
+                    KeyCode::Char('q') | KeyCode::Esc => close = true,
+                    _ => {}
+                },
+            }
+        }
+        if close {
+            self.prune = None;
+            self.refresh();
+            return;
+        }
+        if nothing_selected {
+            self.status =
+                Some("nothing selected - press space to toggle items".to_string());
+            self.status_set_at = Some(Instant::now());
+        }
+        if execute {
+            self.error = None;
+            let plan = match &self.prune {
+                Some(pv) => pv.plan.clone(),
+                None => return,
+            };
+            if let Some(plan) = plan {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let results = prune::execute(&plan);
+                    let _ = tx.send(Outcome::PruneDone(results));
+                });
+            }
+            return;
+        }
+        if rescan {
+            if let Some(pv) = &mut self.prune {
+                pv.reset_for_scan();
+            }
+            self.spawn_prune_collect();
         }
     }
 
