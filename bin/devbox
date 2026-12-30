@@ -47,6 +47,7 @@ Commands:
   logs [name|dir] [-f|--follow]  Show Rex server logs inside the container
   stop [name|dir]                Gracefully stop Rex and the dev container
   rm [name|dir]                  Stop and remove the dev container
+  prune [-y|--yes]               Remove all devbox containers that are not running
   ls                             List devbox containers in any state (running and stopped)
   doctor                         Check Docker, devcontainer CLI, .env, and base image
 
@@ -1400,6 +1401,55 @@ cmd_rm() {
     log "Removed."
 }
 
+cmd_prune() {
+    local force=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -y|--yes|--force) force=true; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "Unknown option for prune: $1" ;;
+        esac
+    done
+
+    # Collect every devbox-managed container that is not currently running
+    local ids=() names=() states=()
+    local id name status
+    while IFS=$'\t' read -r id name status; do
+        [[ -n "$id" ]] || continue
+        [[ "$status" == "Up "* ]] && continue
+        ids+=("$id")
+        names+=("$name")
+        states+=("$status")
+    done < <(docker ps -a \
+        --filter "label=devbox.managed=true" \
+        --format '{{.ID}}\t{{.Names}}\t{{.Status}}')
+
+    if [[ ${#ids[@]} -eq 0 ]]; then
+        log "Nothing to prune: no stopped devbox containers."
+        return 0
+    fi
+
+    log "Containers to remove (${#ids[@]}):"
+    local i
+    for i in "${!ids[@]}"; do
+        printf '  %s\t%s\t%s\n' "${names[$i]}" "${ids[$i]}" "${states[$i]}"
+    done
+
+    if [[ "$force" != "true" ]]; then
+        if [[ ! -t 0 ]]; then
+            die "Refusing to prune without confirmation; re-run with -y to skip the prompt."
+        fi
+        local answer
+        read -r -p "Remove ${#ids[@]} container(s)? [y/N] " answer
+        [[ "$answer" =~ ^[yY] ]] || die "Aborted."
+    fi
+
+    for i in "${!ids[@]}"; do
+        docker rm "${ids[$i]}" >/dev/null
+        log "Removed ${names[$i]} (${ids[$i]})"
+    done
+}
+
 cmd_ls() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -1487,6 +1537,7 @@ main() {
         logs)   cmd_logs "$@" ;;
         stop)   cmd_stop "$@" ;;
         rm)     cmd_rm "$@" ;;
+        prune)  cmd_prune "$@" ;;
         ls)     cmd_ls "$@" ;;
         doctor) cmd_doctor "$@" ;;
         -h|--help|help) usage ;;
