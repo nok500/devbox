@@ -1,6 +1,6 @@
 use std::process::Command;
 
-/// A devbox-managed container as shown in the dashboard.
+/// A devbox-managed container as shown in the devboxes pane.
 #[derive(Debug, Clone)]
 pub struct Container {
     pub id: String,
@@ -9,13 +9,12 @@ pub struct Container {
     pub state: String,
     /// Human-readable docker status, e.g. "Up 5 minutes" or "Exited (0) ...".
     pub status: String,
-    pub image: String,
     /// Value of the devbox.workspace label ("" when absent).
     pub workspace: String,
 }
 
 const PS_FORMAT: &str =
-    "{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}\t{{.Label \"devbox.workspace\"}}";
+    "{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label \"devbox.workspace\"}}";
 
 /// Run `docker <args>` and return stdout, or the trimmed stderr on failure.
 fn docker_run(args: &[&str]) -> Result<String, String> {
@@ -66,7 +65,7 @@ pub fn list() -> Result<Vec<Container>, String> {
             continue;
         }
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 6 {
+        if fields.len() < 5 {
             continue;
         }
         containers.push(Container {
@@ -74,8 +73,7 @@ pub fn list() -> Result<Vec<Container>, String> {
             name: fields[1].to_string(),
             state: fields[2].to_string(),
             status: fields[3].to_string(),
-            image: fields[4].to_string(),
-            workspace: fields[5].to_string(),
+            workspace: fields[4].to_string(),
         });
     }
     containers.sort_by(|a, b| a.name.cmp(&b.name));

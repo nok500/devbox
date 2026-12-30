@@ -40,14 +40,15 @@ Every container boots with:
 │       └── .devcontainer/
 │           └── devcontainer.json                  # Standard containers.dev config (devbox-rea)
 ├── tui/
-│   ├── Cargo.toml                                 # devbox-tui crate (ratatui workspace launcher + dashboard)
+│   ├── Cargo.toml                                 # devbox-tui crate (ratatui three-pane workspace TUI)
 │   └── src/
 │       ├── main.rs                                # Entry point: panic-safe terminal setup
-│       ├── app.rs                                 # App state, keybindings, suspend-exec actions, background tasks
-│       ├── docker.rs                              # docker CLI data layer (labels, ps, start/stop, prune)
-│       ├── workspace.rs                           # Workspace launcher: source merge, fuzzy filter, action menu
+│       ├── app.rs                                 # App state, pane model, keybindings, up streaming, suspend-exec, background tasks
+│       ├── docker.rs                              # docker CLI data layer (labels, ps, images, start/stop, prune)
+│       ├── images.rs                              # Image list for the images pane + up picker (default, templates, local)
+│       ├── workspace.rs                           # Workspace list: source merge + fuzzy filter
 │       ├── prune.rs                               # Prune flow: collect, plan, execute (mirrors bash devbox prune)
-│       └── ui.rs                                  # ratatui rendering (launcher, container table, prune views, footer)
+│       └── ui.rs                                  # ratatui rendering (three panes, up console, popups, prune views, footer)
 └── bin/
     └── devbox                                     # CLI launcher wrapping @devcontainers/cli
 ```
@@ -120,9 +121,8 @@ devbox build --tools "node@lts python@3.12 go@latest rust@stable"
 
 ## Daily Usage
 
-Running bare `devbox` in a terminal opens an interactive workspace launcher
-(see "Interactive workspace launcher" below); the subcommands here are its CLI
-equivalents.
+Running bare `devbox` in a terminal opens the interactive three-pane TUI
+(see "Interactive TUI" below); the subcommands here are its CLI equivalents.
 
 ### Spin up a dev container for any project
 
@@ -211,60 +211,61 @@ devbox rm devbox-my-project               # Stop and delete the container
 devbox prune                              # Interactive menu: remove leftovers
 ```
 
-### Interactive workspace launcher (`devbox` / `devbox tui`)
+### Interactive TUI (`devbox` / `devbox tui`)
 
 Running `devbox` with no arguments in an interactive terminal opens a ratatui
-workspace launcher. Your current directory is the implicit `up` target (pinned
-first and marked `(current)`), and you can switch to any other workspace right
-inside the TUI:
+TUI with three stacked panes:
+
+1. **Workspaces (top, 50%)** — start a devbox from any workspace. Your current
+   directory is the implicit `up` target (pinned first, marked `(current)`),
+   merged with two other sources and deduplicated by path:
+   - **Labeled workspaces** — containers carrying the `devbox.workspace` label.
+   - **Recents** — `${XDG_STATE_HOME:-~/.local/state}/devbox/recents`, written by
+     `devbox up` (most recent first, capped at 20).
+2. **Images (middle, 25%)** — the images `up` can use: the default
+   `devbox-base:latest`, every `templates/<name>` repo template, and any other
+   local `devbox-*` image (local ones marked with id + size). Informational
+   only — the image is picked when starting a devbox.
+3. **Devboxes (bottom, 25%)** — every devbox container in any state (name,
+   state, status, workspace), the same data as `devbox ls`, with live refresh.
 
 ```bash
 cd tui && cargo build --release            # one-time build (requires Rust ≥ 1.88)
-devbox                                     # launcher for the current directory
-devbox tui                                 # same launcher, explicitly
+devbox                                     # TUI for the current directory
+devbox tui                                 # same TUI, explicitly
 ```
 
-The launcher merges three sources into one list, deduplicated by path:
+Navigation: `tab`/`shift-tab` cycles the focused pane (its border highlights),
+`j`/`k` (or arrows) move within the focused pane, `q`/`esc` quits.
 
-1. **Current directory** — pinned first; the implicit `devbox up` target.
-2. **Labeled workspaces** — containers carrying the `devbox.workspace` label.
-3. **Recents** — `${XDG_STATE_HOME:-~/.local/state}/devbox/recents`, written by
-   `devbox up` (most recent first, capped at 20).
+**Starting a devbox** (top pane) — `/` fuzzy-filters the workspace list
+(subsequence match, ranked; `esc` clears, focus stays put). `enter`/`u` on a
+workspace opens the image picker (`j`/`k` move, `enter` starts, `esc`/`q`
+cancels); the shorthand ref goes to the CLI as `up --image=…`, which resolves
+it against `DEVBOX_REGISTRY` (pull, tag, or local-build fallback). The `up`
+run is captured and streamed in a console pane — the terminal is never
+suspended — and when it finishes, the Tailscale name/URL/connect summary is
+shown. `a` attaches (`devbox shell`), `enter`/`q` returns to the list.
+`ctrl-c` during a running `up` quits the TUI and stops the startup.
 
-Keys by phase:
+**Container actions** (bottom pane) — `enter` opens an action menu for the
+selected container; offered actions depend on its state:
 
-- **Browse** — `j`/`k` (or arrows) move, `/` fuzzy-filters, `enter` opens the
-  action menu, `u` quick-`up`s the highlighted workspace, `s` starts/stops its
-  container, `d` opens the container dashboard, `q`/`esc` quits.
-- **Filter** (`/`) — type to narrow (subsequence fuzzy match, ranked),
-  `up`/`down` move, `esc` clears, `enter` opens the action menu.
-- **Action menu** — `j`/`k` move, `enter` runs, `q`/`esc` goes back. Offered
-  actions depend on the container's state: `up` always; `start` when stopped;
-  `shell` (auto-starts a stopped container); `logs`, `logs -f`, `status`, and
-  `stop` while running; `rm` behind a confirm step.
+- `shell` — always (auto-starts a stopped container first); suspends the TUI
+  and hands the terminal to the real `devbox` CLI.
+- `logs`, `logs -f` — while running; also suspend the TUI, then pause on the
+  main screen until `enter` returns.
+- `status`, `stop` — while running; run in the background and show their
+  captured output in a popup.
+- `rm` — behind a confirm step, captured output popup after.
+- `start` — when stopped.
 
-`up`, `shell`, and `logs` suspend the TUI and hand the terminal to the real
-`devbox` CLI, so long output stays readable and scrollable; `up` and `logs`
-then pause on the main screen until you press `enter` to return. `stop`, `rm`,
-and `status` run in the background and show their captured output in a popup.
+`p` in the bottom pane opens the prune flow.
 
-The binary is looked up at `tui/target/release/devbox-tui`, then on `PATH`, or
-via `$DEVBOX_TUI_BIN`. Without a TTY (or without the binary), bare `devbox`
-prints the usual usage instead.
-
-### Container dashboard (`d` in the launcher)
-
-One level down from the launcher is a dashboard over the same containers as
-`devbox ls`: every devbox container (name, state, status, image, workspace)
-with live refresh. `j`/`k` (or arrows) move, `s`/`enter` start/stop the
-selected container, `p` opens the interactive prune flow, `q`/`esc` returns to
-the launcher.
-
-### Prune flow (`p` in the dashboard)
-
-Same semantics as `devbox prune`, but as a visual multi-select instead of a
-category menu: stopped devbox containers, volumes attached only to stopped
-devbox containers, and stale `vsc-*` build images are listed as candidates.
+**Prune flow** — same semantics as `devbox prune`, but as a visual
+multi-select instead of a category menu: stopped devbox containers, volumes
+attached only to stopped devbox containers, and stale `vsc-*` build images are
+listed as candidates.
 
 - `j`/`k` (or arrows) to move, `space` to toggle an item, `a` to toggle all.
 - `enter` builds the removal plan and shows it for review; selecting a volume
@@ -272,8 +273,12 @@ devbox containers, and stale `vsc-*` build images are listed as candidates.
   own it (marked `*` in the plan), and removing a container sweeps its volumes
   when nothing that stays references them.
 - `y`/`enter` executes the plan (containers → volumes → images), `n`/`esc`
-  goes back; the results popup offers `enter`/`r` to rescan or `q` to return
-  to the dashboard. `ctrl-c` quits from anywhere.
+  goes back; the results popup offers `enter`/`r` to rescan or `q` to return.
+  `ctrl-c` quits from anywhere.
+
+The binary is looked up at `tui/target/release/devbox-tui`, then on `PATH`, or
+via `$DEVBOX_TUI_BIN`. Without a TTY (or without the binary), bare `devbox`
+prints the usual usage instead.
 
 ### Optional: Mounting Extra Host Paths (`.env` / `.env.devbox`)
 

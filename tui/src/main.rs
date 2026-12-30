@@ -1,5 +1,6 @@
 mod app;
 mod docker;
+mod images;
 mod prune;
 mod ui;
 mod workspace;
