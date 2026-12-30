@@ -2,6 +2,7 @@ mod app;
 mod docker;
 mod prune;
 mod ui;
+mod workspace;
 
 use app::App;
 

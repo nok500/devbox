@@ -40,13 +40,14 @@ Every container boots with:
 │       └── .devcontainer/
 │           └── devcontainer.json                  # Standard containers.dev config (devbox-rea)
 ├── tui/
-│   ├── Cargo.toml                                 # devbox-tui crate (ratatui dashboard)
+│   ├── Cargo.toml                                 # devbox-tui crate (ratatui workspace launcher + dashboard)
 │   └── src/
 │       ├── main.rs                                # Entry point: panic-safe terminal setup
-│       ├── app.rs                                 # App state, keybindings, background actions
+│       ├── app.rs                                 # App state, keybindings, suspend-exec actions, background tasks
 │       ├── docker.rs                              # docker CLI data layer (labels, ps, start/stop, prune)
+│       ├── workspace.rs                           # Workspace launcher: source merge, fuzzy filter, action menu
 │       ├── prune.rs                               # Prune flow: collect, plan, execute (mirrors bash devbox prune)
-│       └── ui.rs                                  # ratatui rendering (container table, prune views, footer)
+│       └── ui.rs                                  # ratatui rendering (launcher, container table, prune views, footer)
 └── bin/
     └── devbox                                     # CLI launcher wrapping @devcontainers/cli
 ```
@@ -118,6 +119,10 @@ devbox build --tools "node@lts python@3.12 go@latest rust@stable"
 ---
 
 ## Daily Usage
+
+Running bare `devbox` in a terminal opens an interactive workspace launcher
+(see "Interactive workspace launcher" below); the subcommands here are its CLI
+equivalents.
 
 ### Spin up a dev container for any project
 
@@ -206,20 +211,54 @@ devbox rm devbox-my-project               # Stop and delete the container
 devbox prune                              # Interactive menu: remove leftovers
 ```
 
-### Interactive dashboard (`devbox tui`)
+### Interactive workspace launcher (`devbox` / `devbox tui`)
 
-A ratatui-based terminal dashboard over the same containers as `devbox ls`:
+Running `devbox` with no arguments in an interactive terminal opens a ratatui
+workspace launcher. Your current directory is the implicit `up` target (pinned
+first and marked `(current)`), and you can switch to any other workspace right
+inside the TUI:
 
 ```bash
 cd tui && cargo build --release            # one-time build (requires Rust ≥ 1.88)
-devbox tui                                 # launch the dashboard
+devbox                                     # launcher for the current directory
+devbox tui                                 # same launcher, explicitly
 ```
 
-Shows every devbox container (name, state, status, image, workspace) with live
-refresh; `j`/`k` (or arrows) to move, `s`/`enter` to start/stop the selected
-container, `p` to open the interactive prune flow, `q` to quit. The binary is
-looked up at `tui/target/release/devbox-tui`, then on `PATH`, or via
-`$DEVBOX_TUI_BIN`.
+The launcher merges three sources into one list, deduplicated by path:
+
+1. **Current directory** — pinned first; the implicit `devbox up` target.
+2. **Labeled workspaces** — containers carrying the `devbox.workspace` label.
+3. **Recents** — `${XDG_STATE_HOME:-~/.local/state}/devbox/recents`, written by
+   `devbox up` (most recent first, capped at 20).
+
+Keys by phase:
+
+- **Browse** — `j`/`k` (or arrows) move, `/` fuzzy-filters, `enter` opens the
+  action menu, `u` quick-`up`s the highlighted workspace, `s` starts/stops its
+  container, `d` opens the container dashboard, `q`/`esc` quits.
+- **Filter** (`/`) — type to narrow (subsequence fuzzy match, ranked),
+  `up`/`down` move, `esc` clears, `enter` opens the action menu.
+- **Action menu** — `j`/`k` move, `enter` runs, `q`/`esc` goes back. Offered
+  actions depend on the container's state: `up` always; `start` when stopped;
+  `shell` (auto-starts a stopped container); `logs`, `logs -f`, `status`, and
+  `stop` while running; `rm` behind a confirm step.
+
+`up`, `shell`, and `logs` suspend the TUI and hand the terminal to the real
+`devbox` CLI, so long output stays readable and scrollable; `up` and `logs`
+then pause on the main screen until you press `enter` to return. `stop`, `rm`,
+and `status` run in the background and show their captured output in a popup.
+
+The binary is looked up at `tui/target/release/devbox-tui`, then on `PATH`, or
+via `$DEVBOX_TUI_BIN`. Without a TTY (or without the binary), bare `devbox`
+prints the usual usage instead.
+
+### Container dashboard (`d` in the launcher)
+
+One level down from the launcher is a dashboard over the same containers as
+`devbox ls`: every devbox container (name, state, status, image, workspace)
+with live refresh. `j`/`k` (or arrows) move, `s`/`enter` start/stop the
+selected container, `p` opens the interactive prune flow, `q`/`esc` returns to
+the launcher.
 
 ### Prune flow (`p` in the dashboard)
 

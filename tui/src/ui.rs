@@ -6,8 +6,9 @@ use ratatui::{
     Frame,
 };
 
-use crate::app::App;
+use crate::app::{App, Mode};
 use crate::prune::{Category, Item, Phase, Plan, PruneResult, PruneView};
+use crate::workspace::{OutputMsg, Phase as LauncherPhase, Source, Workspace};
 
 const WIDTHS: [Constraint; 5] = [
     Constraint::Percentage(20),
@@ -34,6 +35,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let had_error = app.error.is_some();
     if let Some(pv) = &mut app.prune {
         render_prune(frame, pv, body, had_error);
+    } else if app.mode == Mode::Launcher {
+        render_launcher(frame, app, body);
     } else {
         render_dashboard(frame, app, body);
     }
@@ -89,6 +92,193 @@ fn render_dashboard(frame: &mut Frame, app: &App, body: Rect) {
     }
 }
 
+// --- launcher view ------------------------------------------------------------
+
+fn launcher_title(lv: &crate::workspace::LauncherView) -> String {
+    if lv.filter.is_empty() {
+        format!(" devbox workspaces ({}) ", lv.items.len())
+    } else {
+        format!(" devbox workspaces - /{} ({}) ", lv.filter, lv.visible().len())
+    }
+}
+
+fn render_launcher(frame: &mut Frame, app: &mut App, body: Rect) {
+    let phase = app.launcher.phase;
+    if app.launcher.visible().is_empty() {
+        let message = if !app.launcher.filter.is_empty() {
+            format!(
+                "No workspaces match '{}'.\n\nPress esc to clear the filter.",
+                app.launcher.filter
+            )
+        } else {
+            "No workspaces found.\n\nStart one with: devbox up <workspace>".to_string()
+        };
+        let block = Block::bordered().title(launcher_title(&app.launcher));
+        frame.render_widget(Paragraph::new(message).block(block), body);
+    } else {
+        render_launcher_list(frame, &mut app.launcher, body);
+    }
+
+    // Popups layered over the list.
+    match phase {
+        LauncherPhase::Menu => {
+            if let Some(ws) = app.launcher.current() {
+                let lines = menu_lines(&app.launcher, ws);
+                render_popup(frame, body, " actions ", lines);
+            }
+        }
+        LauncherPhase::ConfirmRm => {
+            let lines = confirm_rm_lines(&app.launcher);
+            render_popup(frame, body, " remove container? ", lines);
+        }
+        LauncherPhase::Output => {
+            if let Some(out) = app.launcher.output.clone() {
+                let title = out.title.clone();
+                let lines = output_lines(&out);
+                render_popup(frame, body, &title, lines);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn render_launcher_list(frame: &mut Frame, lv: &mut crate::workspace::LauncherView, body: Rect) {
+    let mut rows: Vec<Line> = Vec::new();
+    // Filter prompt line while typing a filter.
+    if lv.phase == LauncherPhase::Filter {
+        rows.push(Line::from(vec![
+            Span::styled(format!(" /{}", lv.filter), Style::new().fg(Color::Cyan)),
+            Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)),
+        ]));
+    }
+    let mut cursor_row = None;
+    for (idx, ws) in lv.visible().iter().enumerate() {
+        if idx == lv.cursor {
+            cursor_row = Some(rows.len());
+        }
+        rows.push(workspace_line(ws, idx == lv.cursor));
+    }
+
+    // Keep the cursor row inside the visible window (block borders take 2).
+    let visible = body.height.saturating_sub(2) as usize;
+    lv.scroll = lv.scroll.min(rows.len().saturating_sub(1));
+    if visible > 0 {
+        if let Some(cr) = cursor_row {
+            if cr < lv.scroll {
+                lv.scroll = cr;
+            } else if cr >= lv.scroll + visible {
+                lv.scroll = cr + 1 - visible;
+            }
+        }
+    }
+    let window: Vec<Line> = rows.into_iter().skip(lv.scroll).take(visible).collect();
+    let paragraph = Paragraph::new(window).block(Block::bordered().title(launcher_title(lv)));
+    frame.render_widget(paragraph, body);
+}
+
+fn workspace_line(ws: &Workspace, cursor: bool) -> Line<'static> {
+    let mut spans = vec![Span::styled(format!(" {}", ws.path), Style::new())];
+    match ws.state() {
+        Some(state) => {
+            spans.push(Span::styled(format!("  {state}"), state_style(state)));
+            if let Some(c) = &ws.container {
+                spans.push(Span::styled(
+                    format!("  {}", c.name),
+                    Style::new().fg(Color::DarkGray),
+                ));
+            }
+        }
+        None => spans.push(Span::styled(
+            "  no container",
+            Style::new().fg(Color::DarkGray),
+        )),
+    }
+    if ws.source == Source::Cwd {
+        spans.push(Span::styled(
+            "  (current)",
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    if cursor {
+        for span in &mut spans {
+            span.style = span.style.add_modifier(Modifier::REVERSED);
+        }
+    }
+    Line::from(spans)
+}
+
+fn menu_lines<'a>(lv: &crate::workspace::LauncherView, ws: &'a Workspace) -> Vec<Line<'a>> {
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut lines = vec![Line::from(Span::styled(
+        format!("Actions for {}", ws.path),
+        bold,
+    ))];
+    for (i, action) in lv.menu.iter().enumerate() {
+        let selected = i == lv.menu_cursor;
+        let label_style = if selected {
+            bold.add_modifier(Modifier::REVERSED)
+        } else {
+            bold
+        };
+        let desc_style = if selected {
+            dim.add_modifier(Modifier::REVERSED)
+        } else {
+            dim
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<10} ", action.label()), label_style),
+            Span::styled(action.description(), desc_style),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " enter: run | j/k: move | q: back ",
+        dim,
+    )));
+    lines
+}
+
+fn confirm_rm_lines(lv: &crate::workspace::LauncherView) -> Vec<Line<'static>> {
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let Some(ws) = lv.current() else {
+        return vec![Line::from("No workspace selected.")];
+    };
+    let name = ws
+        .container
+        .as_ref()
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| "?".to_string());
+    vec![
+        Line::from(format!("Remove container {name}?")),
+        Line::from(format!("  workspace: {}", ws.path)),
+        Line::from("  stops rex and removes the container"),
+        Line::from(""),
+        Line::from(Span::styled("Remove? [y/N]", bold)),
+    ]
+}
+
+fn output_lines(out: &OutputMsg) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut lines: Vec<Line> = if out.lines.is_empty() {
+        vec![Line::from(Span::styled("(no output)", dim))]
+    } else {
+        out.lines.iter().map(|l| Line::from(l.clone())).collect()
+    };
+    lines.push(Line::from(""));
+    let (summary, style) = if out.ok {
+        (
+            "done (exit 0)",
+            Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        ("failed", Style::new().fg(Color::Red).add_modifier(Modifier::BOLD))
+    };
+    lines.push(Line::from(Span::styled(summary, style)));
+    lines.push(Line::from(Span::styled(" enter/q: back ", dim)));
+    lines
+}
+
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let hint = if let Some(pv) = &app.prune {
         match pv.phase {
@@ -100,8 +290,20 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             Phase::Executing => " removing... ",
             Phase::Done => " enter/r: rescan | q: back ",
         }
+    } else if app.mode == Mode::Launcher {
+        match app.launcher.phase {
+            LauncherPhase::Browse => {
+                " j/k: move | enter: actions | u: up | s: start/stop | /: filter | d: dashboard | q: quit "
+            }
+            LauncherPhase::Filter => {
+                " type: filter | enter: actions | up/down: move | esc: clear filter | ctrl-c: quit "
+            }
+            LauncherPhase::Menu => " j/k: move | enter: run | q: back ",
+            LauncherPhase::ConfirmRm => " y/enter: remove | n/esc/q: back ",
+            LauncherPhase::Output => " enter/q: back ",
+        }
     } else {
-        " j/k or arrows: move | s/enter: start-stop | p: prune | q: quit | refreshes every 2s "
+        " j/k or arrows: move | s/enter: start-stop | p: prune | q: back | refreshes every 2s "
     };
     let footer = if let Some(pending) = &app.pending {
         Line::from(Span::styled(

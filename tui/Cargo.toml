@@ -10,5 +10,9 @@ license = "MIT"
 ratatui = "0.30"
 crossterm = "0.29"
 
+[target.'cfg(unix)'.dependencies]
+# SIGINT handling around suspend-exec'd child processes (unix only).
+libc = "0.2"
+
 [profile.release]
 strip = true

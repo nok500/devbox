@@ -14,7 +14,10 @@ die()  { printf '[devbox] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
     cat <<'EOF'
-Usage: devbox <command> [options]
+Usage: devbox [command] [options]
+       devbox                     Launch the interactive workspace launcher
+                                  (current dir = implicit up target; requires
+                                  a TTY, otherwise prints this usage)
 
 Commands:
   build [options]                Build the base image or a template image locally
@@ -52,8 +55,9 @@ Commands:
                                  them, and unused vsc-* build images. -y skips
                                  the menu and removes only stopped containers.
   ls                             List devbox containers in any state (running and stopped)
-  tui                            Interactive dashboard for devbox containers
-                                 (built from tui/ via cargo; or set DEVBOX_TUI_BIN)
+  tui                            Interactive workspace launcher & container
+                                 dashboard (built from tui/ via cargo; or set
+                                 DEVBOX_TUI_BIN)
   doctor                         Check Docker, devcontainer CLI, .env, and base image
 
 Examples:
@@ -95,6 +99,26 @@ load_config() {
     OPENCODE_DATA_DIR="${OPENCODE_DATA_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/opencode}"
     DEVBOX_PASSTHROUGH_ENV="${DEVBOX_PASSTHROUGH_ENV:-}"
     DEVBOX_EXTRA_MOUNTS="${DEVBOX_EXTRA_MOUNTS:-}"
+}
+
+# Prepend a workspace to the recents file read by the TUI launcher
+# ($XDG_STATE_HOME/devbox/recents, most recent first, capped at 20).
+# Best-effort: never fails the caller.
+record_recent_workspace() {
+    local workspace="$1"
+    [[ -n "$workspace" ]] || return 0
+    local state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/devbox"
+    local file="${state_dir}/recents"
+    mkdir -p "$state_dir" 2>/dev/null || return 0
+    local tmp
+    tmp="$(mktemp "${state_dir}/.recents.XXXXXX")" || return 0
+    {
+        printf '%s\n' "$workspace"
+        if [[ -f "$file" ]]; then
+            grep -vxF -- "$workspace" "$file" || true
+        fi
+    } | head -n 20 > "$tmp"
+    mv "$tmp" "$file"
 }
 
 resolve_workspace() {
@@ -1186,6 +1210,9 @@ PY
     else
         warn "Container started, but could not locate it to read Tailscale status."
     fi
+
+    # Show up in the TUI launcher's recent-workspaces list.
+    record_recent_workspace "$workspace" || warn "could not record recent workspace"
 }
 
 cmd_exec() {
@@ -1848,25 +1875,34 @@ cmd_ls() {
         --format 'table {{.Names}}\t{{.ID}}\t{{.Status}}\t{{.Label "devbox.hostname"}}\t{{.Label "devbox.workspace"}}'
 }
 
+# Resolve the devbox-tui binary: $DEVBOX_TUI_BIN -> repo build -> PATH.
+# Prints the path, or nothing when no candidate exists.
+find_tui_bin() {
+    if [[ -n "${DEVBOX_TUI_BIN:-}" ]]; then
+        printf '%s' "$DEVBOX_TUI_BIN"
+    elif [[ -x "${REPO_ROOT}/tui/target/release/devbox-tui" ]]; then
+        printf '%s' "${REPO_ROOT}/tui/target/release/devbox-tui"
+    elif command -v devbox-tui >/dev/null 2>&1; then
+        command -v devbox-tui
+    fi
+}
+
 cmd_tui() {
     if [[ ! -t 0 ]]; then
         die "devbox tui requires an interactive terminal."
     fi
 
-    local bin=""
-    if [[ -n "${DEVBOX_TUI_BIN:-}" ]]; then
-        [[ -x "$DEVBOX_TUI_BIN" ]] || die "DEVBOX_TUI_BIN is not executable: $DEVBOX_TUI_BIN"
-        bin="$DEVBOX_TUI_BIN"
-    elif [[ -x "${REPO_ROOT}/tui/target/release/devbox-tui" ]]; then
-        bin="${REPO_ROOT}/tui/target/release/devbox-tui"
-    elif command -v devbox-tui >/dev/null 2>&1; then
-        bin="$(command -v devbox-tui)"
+    if [[ -n "${DEVBOX_TUI_BIN:-}" && ! -x "$DEVBOX_TUI_BIN" ]]; then
+        die "DEVBOX_TUI_BIN is not executable: $DEVBOX_TUI_BIN"
     fi
-
-    if [[ -z "$bin" ]]; then
+    local bin
+    bin="$(find_tui_bin)"
+    if [[ -z "$bin" || ! -x "$bin" ]]; then
         die "devbox-tui binary not found. Build it with: cd ${REPO_ROOT}/tui && cargo build --release (or set DEVBOX_TUI_BIN to an existing binary)."
     fi
 
+    # The TUI execs this CLI for up/shell/logs/stop/rm/status actions.
+    export DEVBOX_CLI="$SCRIPT_PATH"
     exec "$bin" "$@"
 }
 
@@ -1927,6 +1963,17 @@ cmd_doctor() {
 
 main() {
     if [[ $# -eq 0 ]]; then
+        # Interactive terminal: open the workspace launcher with the current
+        # directory as the implicit up target. Fall back to usage when the
+        # TUI binary is missing or this is not a TTY.
+        if [[ -t 0 && -t 1 ]]; then
+            local bin
+            bin="$(find_tui_bin)"
+            if [[ -n "$bin" && -x "$bin" ]]; then
+                export DEVBOX_CLI="$SCRIPT_PATH"
+                exec "$bin"
+            fi
+        fi
         usage
         exit 0
     fi
@@ -1952,4 +1999,8 @@ main() {
     esac
 }
 
-main "$@"
+# Only run when executed directly, so the script can be sourced for its
+# helper functions (e.g. unit-testing record_recent_workspace).
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
