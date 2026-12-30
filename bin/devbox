@@ -47,7 +47,10 @@ Commands:
   logs [name|dir] [-f|--follow]  Show Rex server logs inside the container
   stop [name|dir]                Gracefully stop Rex and the dev container
   rm [name|dir]                  Stop and remove the dev container
-  prune [-y|--yes]               Remove all devbox containers that are not running
+  prune [-y|--yes|--force]       Interactive menu to remove devbox leftovers:
+                                 stopped containers, volumes attached only to
+                                 them, and unused vsc-* build images. -y skips
+                                 the menu and removes only stopped containers.
   ls                             List devbox containers in any state (running and stopped)
   doctor                         Check Docker, devcontainer CLI, .env, and base image
 
@@ -1401,6 +1404,399 @@ cmd_rm() {
     log "Removed."
 }
 
+# --- prune helpers -----------------------------------------------------------
+# Globals filled by the collection functions:
+#   PRUNE_C_IDS/NAMES/STATES   stopped devbox-managed containers
+#   PRUNE_V_NAMES              volumes attached only to those containers
+#   PRUNE_I_REFS/IDS/SIZES     vsc-* devcontainer build image tags
+#   PRUNE_I_UNTAG              per image: true = tag removal only (image ID
+#                              still referenced by a kept container)
+# Globals set by prune_select_menu / prune_build_plan:
+#   PRUNE_SEL_CONTAINERS/VOLUMES/IMAGES   true/false category selection
+#   PRUNE_RM_C_IDS/NAMES/STATES, PRUNE_RM_V_NAMES, PRUNE_RM_I_REFS/IDS/SIZES/UNTAG
+
+prune_collect_containers() {
+    PRUNE_C_IDS=() PRUNE_C_NAMES=() PRUNE_C_STATES=()
+    local id name status
+    while IFS=$'\t' read -r id name status; do
+        [[ -n "$id" ]] || continue
+        if [[ "$status" == "Up "* ]]; then
+            continue
+        fi
+        PRUNE_C_IDS+=("$id")
+        PRUNE_C_NAMES+=("$name")
+        PRUNE_C_STATES+=("$status")
+    done < <(docker ps -a \
+        --filter "label=devbox.managed=true" \
+        --format '{{.ID}}\t{{.Names}}\t{{.Status}}')
+}
+
+prune_is_stopped_devbox() {
+    local cid="$1" existing
+    for existing in "${PRUNE_C_IDS[@]}"; do
+        if [[ "$existing" == "$cid" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+prune_collect_volumes() {
+    PRUNE_V_NAMES=()
+    [[ ${#PRUNE_C_IDS[@]} -gt 0 ]] || return 0
+    local cid vname seen=" " ref safe
+    for cid in "${PRUNE_C_IDS[@]}"; do
+        while IFS= read -r vname; do
+            [[ -n "$vname" ]] || continue
+            if [[ "$seen" == *" $vname "* ]]; then
+                continue
+            fi
+            # Only offer volumes that no container outside the stopped set
+            # references; bind mounts are user data and never offered.
+            safe=true
+            while IFS= read -r ref; do
+                [[ -n "$ref" ]] || continue
+                if ! prune_is_stopped_devbox "$ref"; then
+                    safe=false
+                fi
+            done < <(docker ps -a --filter "volume=$vname" --format '{{.ID}}')
+            if [[ "$safe" == "true" ]]; then
+                seen+=" $vname "
+                PRUNE_V_NAMES+=("$vname")
+            fi
+        done < <(docker inspect --format \
+            '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' \
+            "$cid")
+    done
+}
+
+prune_collect_images() {
+    PRUNE_I_REFS=() PRUNE_I_IDS=() PRUNE_I_SIZES=() PRUNE_I_UNTAG=()
+    # Image IDs (short hex) still referenced by containers outside the stopped
+    # set: running devbox containers, stopped non-devbox containers, etc.
+    local inuse=" " cid img_id img_short ref id id12 size untag
+    while IFS=$'\t' read -r cid _; do
+        [[ -n "$cid" ]] || continue
+        if prune_is_stopped_devbox "$cid"; then
+            continue
+        fi
+        img_id="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null)" || continue
+        img_id="${img_id#sha256:}"
+        inuse+=" ${img_id:0:12} "
+    done < <(docker ps -a --format '{{.ID}}\t{{.Names}}\t{{.Status}}')
+
+    # Tag counts per image ID: an in-use ID with several tags can still be
+    # "removed" safely (docker rmi only drops that one tag), but an in-use ID
+    # with a single tag cannot be removed at all without -f.
+    local -A tag_count=()
+    while IFS=$'\t' read -r ref id size; do
+        [[ -n "$ref" ]] || continue
+        id="${id#sha256:}"
+        id12="${id:0:12}"
+        tag_count[$id12]=$(( ${tag_count[$id12]:-0} + 1 ))
+    done < <(docker images --format '{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}')
+
+    while IFS=$'\t' read -r ref id size; do
+        [[ -n "$ref" ]] || continue
+        [[ "$ref" == vsc-* ]] || continue
+        id="${id#sha256:}"
+        id12="${id:0:12}"
+        untag=false
+        if [[ "$inuse" == *" $id12 "* ]]; then
+            if (( ${tag_count[$id12]:-0} < 2 )); then
+                continue
+            fi
+            untag=true
+        fi
+        PRUNE_I_REFS+=("$ref")
+        PRUNE_I_IDS+=("$id12")
+        PRUNE_I_SIZES+=("$size")
+        PRUNE_I_UNTAG+=("$untag")
+    done < <(docker images --format '{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}')
+}
+
+prune_select_menu() {
+    local sel tok
+    local -a tokens clean
+    while true; do
+        printf '[devbox] DevBox leftovers found:\n' >&2
+        printf '  1) Containers (%d)   stopped devbox containers\n' "${#PRUNE_C_IDS[@]}" >&2
+        printf '  2) Volumes (%d)      volumes attached only to stopped devbox containers\n' "${#PRUNE_V_NAMES[@]}" >&2
+        printf '  3) Images (%d)       devbox build images (vsc-*) unused or stale\n' "${#PRUNE_I_REFS[@]}" >&2
+        printf 'Select what to remove [1-3 comma-separated, a=all, q=quit; Enter aborts]: ' >&2
+        if ! IFS= read -r sel; then
+            printf '\n' >&2
+            die "Prune cancelled."
+        fi
+        tokens=()
+        IFS=$' \t,' read -r -a tokens <<< "$sel"
+        clean=()
+        for tok in "${tokens[@]}"; do
+            [[ -n "$tok" ]] && clean+=("$tok")
+        done
+        if [[ ${#clean[@]} -eq 0 ]]; then
+            die "Aborted."
+        fi
+        local sel_c=false sel_v=false sel_i=false
+        local has_all=false has_quit=false bad=false
+        for tok in "${clean[@]}"; do
+            case "$tok" in
+                1) sel_c=true ;;
+                2) sel_v=true ;;
+                3) sel_i=true ;;
+                a|A|all) has_all=true ;;
+                q|Q|quit) has_quit=true ;;
+                *) bad=true ;;
+            esac
+        done
+        if [[ "$bad" == "true" ]]; then
+            printf 'Invalid selection: %s\n' "$sel" >&2
+            continue
+        fi
+        if [[ "$has_quit" == "true" ]]; then
+            die "Aborted."
+        fi
+        if [[ "$has_all" == "true" ]]; then
+            sel_c=true sel_v=true sel_i=true
+        fi
+        PRUNE_SEL_CONTAINERS="$sel_c"
+        PRUNE_SEL_VOLUMES="$sel_v"
+        PRUNE_SEL_IMAGES="$sel_i"
+        return 0
+    done
+}
+
+prune_add_rm_container() {
+    local cid="$1" name="$2" state="$3" existing
+    for existing in "${PRUNE_RM_C_IDS[@]}"; do
+        if [[ "$existing" == "$cid" ]]; then
+            return 0
+        fi
+    done
+    PRUNE_RM_C_IDS+=("$cid")
+    PRUNE_RM_C_NAMES+=("$name")
+    PRUNE_RM_C_STATES+=("$state")
+}
+
+prune_add_stopped_container() {
+    local cid="$1" i
+    for i in "${!PRUNE_C_IDS[@]}"; do
+        if [[ "${PRUNE_C_IDS[$i]}" == "$cid" ]]; then
+            prune_add_rm_container "$cid" "${PRUNE_C_NAMES[$i]}" "${PRUNE_C_STATES[$i]}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+prune_is_in_rm_set() {
+    local cid="$1" existing
+    for existing in "${PRUNE_RM_C_IDS[@]}"; do
+        if [[ "$existing" == "$cid" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+prune_build_plan() {
+    PRUNE_RM_C_IDS=() PRUNE_RM_C_NAMES=() PRUNE_RM_C_STATES=()
+    PRUNE_RM_V_NAMES=()
+    PRUNE_RM_I_REFS=() PRUNE_RM_I_IDS=() PRUNE_RM_I_SIZES=() PRUNE_RM_I_UNTAG=()
+    local i cid vname ref img_id img_short safe queued existing
+
+    if [[ "$PRUNE_SEL_CONTAINERS" == "true" ]]; then
+        for i in "${!PRUNE_C_IDS[@]}"; do
+            prune_add_rm_container "${PRUNE_C_IDS[$i]}" "${PRUNE_C_NAMES[$i]}" "${PRUNE_C_STATES[$i]}"
+        done
+    fi
+
+    if [[ "$PRUNE_SEL_VOLUMES" == "true" ]]; then
+        for vname in "${PRUNE_V_NAMES[@]}"; do
+            safe=true
+            # docker volume rm fails while any container attaches the volume,
+            # so include its stopped owner containers in the removal plan.
+            while IFS= read -r ref; do
+                [[ -n "$ref" ]] || continue
+                if prune_is_stopped_devbox "$ref"; then
+                    prune_add_stopped_container "$ref"
+                else
+                    safe=false
+                fi
+            done < <(docker ps -a --filter "volume=$vname" --format '{{.ID}}')
+            if [[ "$safe" == "true" ]]; then
+                PRUNE_RM_V_NAMES+=("$vname")
+            else
+                warn "Skipping volume ${vname:0:12}: still attached to a container that is not being removed"
+            fi
+        done
+    fi
+
+    # Orphan sweep: volumes of containers that are being removed become
+    # unattributable orphans, so remove them too unless a kept container
+    # still references them. Covers containers pulled in automatically by
+    # volume/image selection as well as explicitly selected ones.
+    if [[ ${#PRUNE_RM_C_IDS[@]} -gt 0 ]]; then
+        for cid in "${PRUNE_RM_C_IDS[@]}"; do
+            while IFS= read -r vname; do
+                [[ -n "$vname" ]] || continue
+                queued=false
+                for existing in "${PRUNE_RM_V_NAMES[@]}"; do
+                    if [[ "$existing" == "$vname" ]]; then
+                        queued=true
+                        break
+                    fi
+                done
+                if [[ "$queued" == "true" ]]; then
+                    continue
+                fi
+                safe=true
+                while IFS= read -r ref; do
+                    [[ -n "$ref" ]] || continue
+                    if ! prune_is_in_rm_set "$ref"; then
+                        safe=false
+                    fi
+                done < <(docker ps -a --filter "volume=$vname" --format '{{.ID}}')
+                if [[ "$safe" == "true" ]]; then
+                    PRUNE_RM_V_NAMES+=("$vname")
+                else
+                    log "Keeping volume ${vname:0:12}: still attached to a container that stays"
+                fi
+            done < <(docker inspect --format \
+                '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' \
+                "$cid")
+        done
+    fi
+
+    if [[ "$PRUNE_SEL_IMAGES" == "true" ]]; then
+        for i in "${!PRUNE_I_REFS[@]}"; do
+            if [[ "${PRUNE_I_UNTAG[$i]}" != "true" ]]; then
+                # Full removal: stopped devbox containers may own this image;
+                # include them so docker rmi can actually remove the layers.
+                # (Untag-only images stay referenced by a kept container, so
+                # no container needs to be pulled into the plan.)
+                for cid in "${PRUNE_C_IDS[@]}"; do
+                    img_id="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null)" || continue
+                    img_id="${img_id#sha256:}"
+                    img_short="${img_id:0:12}"
+                    if [[ "$img_short" == "${PRUNE_I_IDS[$i]}" ]]; then
+                        prune_add_stopped_container "$cid"
+                    fi
+                done
+            fi
+            PRUNE_RM_I_REFS+=("${PRUNE_I_REFS[$i]}")
+            PRUNE_RM_I_IDS+=("${PRUNE_I_IDS[$i]}")
+            PRUNE_RM_I_SIZES+=("${PRUNE_I_SIZES[$i]}")
+            PRUNE_RM_I_UNTAG+=("${PRUNE_I_UNTAG[$i]}")
+        done
+    fi
+}
+
+prune_print_plan() {
+    local i v
+    if [[ ${#PRUNE_RM_C_IDS[@]} -gt 0 ]]; then
+        log "Containers to remove (${#PRUNE_RM_C_IDS[@]}):"
+        for i in "${!PRUNE_RM_C_IDS[@]}"; do
+            printf '  %s\t%s\t%s\n' "${PRUNE_RM_C_NAMES[$i]}" "${PRUNE_RM_C_IDS[$i]:0:12}" "${PRUNE_RM_C_STATES[$i]}"
+        done
+    fi
+    if [[ ${#PRUNE_RM_V_NAMES[@]} -gt 0 ]]; then
+        log "Volumes to remove (${#PRUNE_RM_V_NAMES[@]}):"
+        for v in "${PRUNE_RM_V_NAMES[@]}"; do
+            if [[ ${#v} -gt 24 ]]; then
+                printf '  %s...\n' "${v:0:12}"
+            else
+                printf '  %s\n' "$v"
+            fi
+        done
+    fi
+    if [[ ${#PRUNE_RM_I_REFS[@]} -gt 0 ]]; then
+        log "Images to remove (${#PRUNE_RM_I_REFS[@]}):"
+        for i in "${!PRUNE_RM_I_REFS[@]}"; do
+            if [[ "${PRUNE_RM_I_UNTAG[$i]}" == "true" ]]; then
+                printf '  %s\t%s\t%s\t(untag only: image data still in use)\n' \
+                    "${PRUNE_RM_I_REFS[$i]}" "${PRUNE_RM_I_IDS[$i]}" "${PRUNE_RM_I_SIZES[$i]}"
+            else
+                printf '  %s\t%s\t%s\n' "${PRUNE_RM_I_REFS[$i]}" "${PRUNE_RM_I_IDS[$i]}" "${PRUNE_RM_I_SIZES[$i]}"
+            fi
+        done
+    fi
+    if [[ "$PRUNE_SEL_CONTAINERS" != "true" && ${#PRUNE_RM_C_IDS[@]} -gt 0 ]]; then
+        log "Note: containers above were added automatically because selected volumes/images attach to them."
+    fi
+}
+
+prune_execute_plan() {
+    local i v failures=0 out
+    for i in "${!PRUNE_RM_C_IDS[@]}"; do
+        if docker rm "${PRUNE_RM_C_IDS[$i]}" >/dev/null; then
+            log "Removed container ${PRUNE_RM_C_NAMES[$i]} (${PRUNE_RM_C_IDS[$i]:0:12})"
+        else
+            warn "Failed to remove container ${PRUNE_RM_C_NAMES[$i]} (${PRUNE_RM_C_IDS[$i]:0:12})"
+            failures=$((failures + 1))
+        fi
+    done
+    for v in "${PRUNE_RM_V_NAMES[@]}"; do
+        if docker volume rm "$v" >/dev/null; then
+            log "Removed volume ${v:0:12}"
+        else
+            warn "Failed to remove volume ${v:0:12}"
+            failures=$((failures + 1))
+        fi
+    done
+    for i in "${!PRUNE_RM_I_REFS[@]}"; do
+        if out="$(docker rmi "${PRUNE_RM_I_REFS[$i]}" 2>&1)"; then
+            if [[ "$out" == *"Deleted:"* ]]; then
+                log "Removed image ${PRUNE_RM_I_REFS[$i]} (${PRUNE_RM_I_IDS[$i]}, ${PRUNE_RM_I_SIZES[$i]})"
+            else
+                log "Untagged image ${PRUNE_RM_I_REFS[$i]} (image data kept: still referenced by another tag or container)"
+            fi
+        else
+            warn "Failed to remove image ${PRUNE_RM_I_REFS[$i]}: ${out//$'\n'/ | }"
+            failures=$((failures + 1))
+        fi
+    done
+    [[ "$failures" -eq 0 ]]
+}
+
+prune_run_plan() {
+    if [[ ${#PRUNE_RM_C_IDS[@]} -eq 0 && ${#PRUNE_RM_V_NAMES[@]} -eq 0 && ${#PRUNE_RM_I_REFS[@]} -eq 0 ]]; then
+        log "Nothing to remove."
+        return 0
+    fi
+    prune_print_plan
+    local answer
+    if ! read -r -p "Remove as planned? [y/N] " answer; then
+        printf '\n' >&2
+        die "Aborted."
+    fi
+    if [[ ! "$answer" =~ ^[yY] ]]; then
+        die "Aborted."
+    fi
+    if prune_execute_plan; then
+        log "Prune complete."
+    else
+        warn "Prune finished with errors; see warnings above."
+        return 1
+    fi
+}
+
+prune_remove_stopped_containers() {
+    if [[ ${#PRUNE_C_IDS[@]} -eq 0 ]]; then
+        log "Nothing to prune: no stopped devbox containers."
+        return 0
+    fi
+    log "Containers to remove (${#PRUNE_C_IDS[@]}):"
+    local i
+    for i in "${!PRUNE_C_IDS[@]}"; do
+        printf '  %s\t%s\t%s\n' "${PRUNE_C_NAMES[$i]}" "${PRUNE_C_IDS[$i]:0:12}" "${PRUNE_C_STATES[$i]}"
+    done
+    for i in "${!PRUNE_C_IDS[@]}"; do
+        docker rm "${PRUNE_C_IDS[$i]}" >/dev/null
+        log "Removed ${PRUNE_C_NAMES[$i]} (${PRUNE_C_IDS[$i]:0:12})"
+    done
+}
+
 cmd_prune() {
     local force=false
     while [[ $# -gt 0 ]]; do
@@ -1411,43 +1807,29 @@ cmd_prune() {
         esac
     done
 
-    # Collect every devbox-managed container that is not currently running
-    local ids=() names=() states=()
-    local id name status
-    while IFS=$'\t' read -r id name status; do
-        [[ -n "$id" ]] || continue
-        [[ "$status" == "Up "* ]] && continue
-        ids+=("$id")
-        names+=("$name")
-        states+=("$status")
-    done < <(docker ps -a \
-        --filter "label=devbox.managed=true" \
-        --format '{{.ID}}\t{{.Names}}\t{{.Status}}')
+    prune_collect_containers
 
-    if [[ ${#ids[@]} -eq 0 ]]; then
-        log "Nothing to prune: no stopped devbox containers."
+    # Non-interactive legacy path: stopped containers only.
+    if [[ "$force" == "true" ]]; then
+        prune_remove_stopped_containers
         return 0
     fi
 
-    log "Containers to remove (${#ids[@]}):"
-    local i
-    for i in "${!ids[@]}"; do
-        printf '  %s\t%s\t%s\n' "${names[$i]}" "${ids[$i]}" "${states[$i]}"
-    done
-
-    if [[ "$force" != "true" ]]; then
-        if [[ ! -t 0 ]]; then
-            die "Refusing to prune without confirmation; re-run with -y to skip the prompt."
-        fi
-        local answer
-        read -r -p "Remove ${#ids[@]} container(s)? [y/N] " answer
-        [[ "$answer" =~ ^[yY] ]] || die "Aborted."
+    if [[ ! -t 0 ]]; then
+        die "Refusing to prune without confirmation; re-run with -y to remove stopped containers non-interactively."
     fi
 
-    for i in "${!ids[@]}"; do
-        docker rm "${ids[$i]}" >/dev/null
-        log "Removed ${names[$i]} (${ids[$i]})"
-    done
+    prune_collect_volumes
+    prune_collect_images
+
+    if [[ ${#PRUNE_C_IDS[@]} -eq 0 && ${#PRUNE_V_NAMES[@]} -eq 0 && ${#PRUNE_I_REFS[@]} -eq 0 ]]; then
+        log "Nothing to prune: no stopped devbox containers, orphaned volumes, or unused devbox build images."
+        return 0
+    fi
+
+    prune_select_menu
+    prune_build_plan
+    prune_run_plan
 }
 
 cmd_ls() {
