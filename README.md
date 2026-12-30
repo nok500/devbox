@@ -39,6 +39,13 @@ Every container boots with:
 │       ├── smoke-test.sh                          # CI verification test for devbox-rea
 │       └── .devcontainer/
 │           └── devcontainer.json                  # Standard containers.dev config (devbox-rea)
+├── tui/
+│   ├── Cargo.toml                                 # devbox-tui crate (ratatui dashboard)
+│   └── src/
+│       ├── main.rs                                # Entry point: panic-safe terminal setup
+│       ├── app.rs                                 # App state, keybindings, background actions
+│       ├── docker.rs                              # docker CLI data layer (labels, ps, start/stop)
+│       └── ui.rs                                  # ratatui rendering (container table, footer)
 └── bin/
     └── devbox                                     # CLI launcher wrapping @devcontainers/cli
 ```
@@ -192,10 +199,25 @@ By default (`SYNC_AGENT_CONFIGS=true`), `devbox up` mounts your existing host ag
 devbox shell devbox-my-project            # Open bash by name, ID, or project path
 devbox exec devbox-my-project -- git status
 devbox logs devbox-my-project -f          # Follow Rex server logs
-devbox ls                                 # List running devbox containers (-a includes stopped)
+devbox ls                                 # List devbox containers in any state
 devbox stop devbox-my-project             # Gracefully stop Rex + container
 devbox rm devbox-my-project               # Stop and delete the container
+devbox prune                              # Interactive menu: remove leftovers
 ```
+
+### Interactive dashboard (`devbox tui`)
+
+A ratatui-based terminal dashboard over the same containers as `devbox ls`:
+
+```bash
+cd tui && cargo build --release            # one-time build (requires Rust ≥ 1.88)
+devbox tui                                 # launch the dashboard
+```
+
+Shows every devbox container (name, state, status, image, workspace) with live
+refresh; `j`/`k` (or arrows) to move, `s`/`enter` to start/stop the selected
+container, `q` to quit. The binary is looked up at
+`tui/target/release/devbox-tui`, then on `PATH`, or via `$DEVBOX_TUI_BIN`.
 
 ### Optional: Mounting Extra Host Paths (`.env` / `.env.devbox`)
 

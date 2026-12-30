@@ -52,6 +52,8 @@ Commands:
                                  them, and unused vsc-* build images. -y skips
                                  the menu and removes only stopped containers.
   ls                             List devbox containers in any state (running and stopped)
+  tui                            Interactive dashboard for devbox containers
+                                 (built from tui/ via cargo; or set DEVBOX_TUI_BIN)
   doctor                         Check Docker, devcontainer CLI, .env, and base image
 
 Examples:
@@ -1846,6 +1848,28 @@ cmd_ls() {
         --format 'table {{.Names}}\t{{.ID}}\t{{.Status}}\t{{.Label "devbox.hostname"}}\t{{.Label "devbox.workspace"}}'
 }
 
+cmd_tui() {
+    if [[ ! -t 0 ]]; then
+        die "devbox tui requires an interactive terminal."
+    fi
+
+    local bin=""
+    if [[ -n "${DEVBOX_TUI_BIN:-}" ]]; then
+        [[ -x "$DEVBOX_TUI_BIN" ]] || die "DEVBOX_TUI_BIN is not executable: $DEVBOX_TUI_BIN"
+        bin="$DEVBOX_TUI_BIN"
+    elif [[ -x "${REPO_ROOT}/tui/target/release/devbox-tui" ]]; then
+        bin="${REPO_ROOT}/tui/target/release/devbox-tui"
+    elif command -v devbox-tui >/dev/null 2>&1; then
+        bin="$(command -v devbox-tui)"
+    fi
+
+    if [[ -z "$bin" ]]; then
+        die "devbox-tui binary not found. Build it with: cd ${REPO_ROOT}/tui && cargo build --release (or set DEVBOX_TUI_BIN to an existing binary)."
+    fi
+
+    exec "$bin" "$@"
+}
+
 cmd_doctor() {
     load_config
     echo "=== DevBox Doctor ==="
@@ -1921,6 +1945,7 @@ main() {
         rm)     cmd_rm "$@" ;;
         prune)  cmd_prune "$@" ;;
         ls)     cmd_ls "$@" ;;
+        tui)    cmd_tui "$@" ;;
         doctor) cmd_doctor "$@" ;;
         -h|--help|help) usage ;;
         *) die "Unknown command: $subcmd (run 'devbox --help')" ;;
