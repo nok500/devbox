@@ -9,6 +9,8 @@ license = "MIT"
 [dependencies]
 ratatui = "0.30"
 crossterm = "0.29"
+# Parsing `tailscale status --json` and rex `api call` payloads.
+serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 # SIGINT handling around suspend-exec'd child processes (unix only).

@@ -3,6 +3,7 @@ mod browser;
 mod docker;
 mod images;
 mod prune;
+mod remote;
 mod ui;
 mod workspace;
 

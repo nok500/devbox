@@ -370,6 +370,7 @@ mod tests {
             state: state.to_string(),
             status: state.to_string(),
             workspace: workspace.to_string(),
+            hostname: String::new(),
         }
     }
 

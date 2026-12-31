@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::process::Stdio;
 use std::sync::mpsc;
@@ -15,6 +16,7 @@ use crate::browser::DirBrowser;
 use crate::docker::{self, Container};
 use crate::images::{self, DevboxImage};
 use crate::prune::{self, Phase, PruneView};
+use crate::remote::{self, ProbeState, RemoteDevbox};
 use crate::ui;
 
 /// Outcome of a background task, reported to the UI.
@@ -35,6 +37,17 @@ pub enum Outcome {
     UpLine(String),
     /// `devbox up` finished; the exit code (None when signalled).
     UpDone(Option<i32>),
+    /// One remote devbox's rex probe finished (background thread):
+    /// the peer's hostname and its probe outcome.
+    RemoteProbe(String, remote::ProbeState),
+}
+
+/// One selectable row of the bottom pane: a local container or a devbox
+/// running on another tailnet machine.
+#[derive(Debug, Clone, Copy)]
+pub enum Entry<'a> {
+    Local(&'a Container),
+    Remote(&'a RemoteDevbox),
 }
 
 /// Which pane the cursor is in (tab / shift-tab cycles).
@@ -361,6 +374,16 @@ pub struct ExecSpec {
 /// before it is replaced by the default keybinding hint.
 const STATUS_TTL: Duration = Duration::from_secs(3);
 
+/// How often the tailnet is rescanned for remote devboxes (the scan itself
+/// is a cheap local `tailscale status` call; probes are the slow part and
+/// run on background threads).
+const REMOTE_SCAN_EVERY: Duration = Duration::from_secs(5);
+/// Unreachable remote peers are retried at most this often.
+const REMOTE_RETRY_EVERY: Duration = Duration::from_secs(30);
+/// Successfully probed remote peers are refreshed this often (session
+/// counts and uptime stay fresh).
+const REMOTE_REPROBE_EVERY: Duration = Duration::from_secs(15);
+
 /// Origin of the current footer error: list errors clear on the next
 /// successful refresh, action errors persist until the next outcome.
 #[derive(Clone, Copy, PartialEq)]
@@ -400,6 +423,19 @@ pub struct App {
     pub pane_rects: [Rect; 4],
     /// Bottom pane: all devbox containers.
     pub containers: Vec<Container>,
+    /// Bottom pane: devboxes running on other tailnet machines (below the
+    /// local ones, after a separator row).
+    pub remote: Vec<RemoteDevbox>,
+    /// Why the last remote discovery failed (shown dim in the pane; the
+    /// last known list is kept, and docker errors stay authoritative).
+    pub remote_error: Option<String>,
+    /// When the tailnet was last rescanned for remote devboxes (throttled).
+    remote_scan_at: Option<Instant>,
+    /// Hostnames with a rex probe in flight (one background thread each).
+    probing: HashSet<String>,
+    /// When each hostname was last probed (retry backoff for failures,
+    /// refresh cadence for successes).
+    probe_at: HashMap<String, Instant>,
     pub selected: Option<usize>,
     pub bottom: BottomView,
     /// Transient success message shown in the footer.
@@ -453,6 +489,11 @@ impl App {
             image_scroll: 0,
             pane_rects: [Rect::default(); 4],
             containers: Vec::new(),
+            remote: Vec::new(),
+            remote_error: None,
+            remote_scan_at: None,
+            probing: HashSet::new(),
+            probe_at: HashMap::new(),
             selected: None,
             bottom: BottomView::new(),
             status: None,
@@ -488,7 +529,7 @@ impl App {
                 self.error_kind = ErrorKind::List;
             }
         }
-        let len = self.containers.len();
+        let len = self.entry_count();
         if len == 0 {
             self.selected = None;
         } else {
@@ -506,6 +547,145 @@ impl App {
                 self.image_cursor = self.image_cursor.min(len - 1);
             }
         }
+        self.scan_remote();
+    }
+
+    /// Number of selectable rows in the bottom pane: local containers plus
+    /// remote devboxes (the separator row between them is not selectable).
+    pub fn entry_count(&self) -> usize {
+        self.containers.len() + self.remote.len()
+    }
+
+    /// The selectable row at combined index `idx` (None when out of range).
+    pub fn entry_at(&self, idx: usize) -> Option<Entry<'_>> {
+        if let Some(c) = self.containers.get(idx) {
+            return Some(Entry::Local(c));
+        }
+        self.remote.get(idx - self.containers.len()).map(Entry::Remote)
+    }
+
+    /// Rescan the tailnet for devboxes on other machines (throttled to
+    /// [`REMOTE_SCAN_EVERY`]) and schedule rex probes for peers whose state
+    /// is stale. Discovery is synchronous (a local `tailscale status` call);
+    /// probes run on background threads and report via `Outcome::RemoteProbe`.
+    fn scan_remote(&mut self) {
+        if let Some(at) = self.remote_scan_at {
+            if at.elapsed() < REMOTE_SCAN_EVERY {
+                return;
+            }
+        }
+        self.remote_scan_at = Some(Instant::now());
+
+        // Local container names plus their devbox.hostname labels identify
+        // the devboxes running on *this* machine; their tsnet peers must not
+        // show up as remote. (Older containers may lack the label; the name
+        // equals the Tailscale hostname under the default naming.)
+        let local_names: HashSet<String> = self
+            .containers
+            .iter()
+            .flat_map(|c| [&c.name, &c.hostname])
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        match remote::discover(&local_names) {
+            Ok(mut found) => {
+                self.remote_error = None;
+                // Carry probe state over for peers seen in the previous scan.
+                for r in &mut found {
+                    if let Some(old) = self.remote.iter().find(|o| o.hostname == r.hostname) {
+                        r.probe = old.probe.clone();
+                    }
+                }
+                self.remote = found;
+            }
+            Err(err) => {
+                // Keep the last known list; surface the reason dim in the pane.
+                self.remote_error = Some(err);
+            }
+        }
+        self.schedule_probes();
+    }
+
+    /// Spawn a probe for every online remote devbox whose rex state is stale:
+    /// never probed, successfully probed more than [`REMOTE_REPROBE_EVERY`]
+    /// ago, or unreachable for more than [`REMOTE_RETRY_EVERY`].
+    fn schedule_probes(&mut self) {
+        let mut spawned: Vec<RemoteDevbox> = Vec::new();
+        for r in &self.remote {
+            if !r.online || self.probing.contains(&r.hostname) {
+                continue;
+            }
+            let stale = match &r.probe {
+                ProbeState::Unprobed => true,
+                _ => self
+                    .probe_at
+                    .get(&r.hostname)
+                    .map(|at| {
+                        let every = match r.probe {
+                            ProbeState::Ok { .. } => REMOTE_REPROBE_EVERY,
+                            _ => REMOTE_RETRY_EVERY,
+                        };
+                        at.elapsed() >= every
+                    })
+                    .unwrap_or(true),
+            };
+            if stale {
+                self.probing.insert(r.hostname.clone());
+                spawned.push(r.clone());
+            }
+        }
+        if spawned.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        for r in spawned {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let state = remote::probe(&r);
+                let _ = tx.send(Outcome::RemoteProbe(r.hostname, state));
+            });
+        }
+    }
+
+    /// Fetch a remote devbox's rex server status in the background; the JSON
+    /// lands in the Output phase like every other captured command.
+    fn spawn_remote_status(&mut self, r: &RemoteDevbox) {
+        let title = format!("rex status {}", r.hostname);
+        let url = format!("https://{}", r.dns_name);
+        let tx = self.tx.clone();
+        self.error = None;
+        self.pending = Some(format!("status {}...", r.hostname));
+        std::thread::spawn(move || {
+            let outcome = match std::process::Command::new("rex")
+                .args(["-S", &url, "--timeout", "6s", "api", "call", "server.status"])
+                .output()
+            {
+                Ok(out) if out.status.success() => Outcome::CmdOutput {
+                    title,
+                    output: remote::pretty_json(&String::from_utf8_lossy(&out.stdout)),
+                    ok: true,
+                },
+                Ok(out) => {
+                    let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let text = if text.is_empty() {
+                        format!("rex -S {url} failed")
+                    } else {
+                        text
+                    };
+                    Outcome::CmdOutput {
+                        title,
+                        output: text,
+                        ok: false,
+                    }
+                }
+                Err(err) => Outcome::CmdOutput {
+                    title,
+                    output: format!("failed to run rex: {err}"),
+                    ok: false,
+                },
+            };
+            let _ = tx.send(outcome);
+        });
     }
 
     fn drain_outcomes(&mut self) {
@@ -590,6 +770,19 @@ impl App {
                     self.up_pid = None;
                     self.refresh();
                 }
+                Outcome::RemoteProbe(hostname, state) => {
+                    self.probing.remove(&hostname);
+                    self.probe_at.insert(hostname.clone(), Instant::now());
+                    // The peer may have disappeared between probe start and
+                    // result; only update a still-listed devbox.
+                    if let Some(r) = self
+                        .remote
+                        .iter_mut()
+                        .find(|r| r.hostname == hostname)
+                    {
+                        r.probe = state;
+                    }
+                }
             }
         }
     }
@@ -606,7 +799,7 @@ impl App {
     }
 
     fn move_down(&mut self) {
-        let len = self.containers.len();
+        let len = self.entry_count();
         if len == 0 {
             return;
         }
@@ -617,7 +810,7 @@ impl App {
     }
 
     fn move_up(&mut self) {
-        let len = self.containers.len();
+        let len = self.entry_count();
         if len == 0 {
             return;
         }
@@ -1273,10 +1466,14 @@ impl App {
         let Some(idx) = self.selected else {
             return;
         };
-        let Some(container) = self.containers.get(idx) else {
-            return;
+        self.bottom.menu = match self.entry_at(idx) {
+            Some(Entry::Local(c)) => Action::available_for(&c.state),
+            // Remote devboxes: only their rex server is reachable from here;
+            // the docker actions (start/stop/rm/logs) live on the machine
+            // running the container.
+            Some(Entry::Remote(_)) => vec![Action::Status],
+            None => return,
         };
-        self.bottom.menu = Action::available_for(&container.state);
         self.bottom.menu_cursor = 0;
         self.bottom.phase = BottomPhase::Menu;
     }
@@ -1289,10 +1486,23 @@ impl App {
         let Some(idx) = self.selected else {
             return;
         };
-        let Some(container) = self.containers.get(idx).cloned() else {
-            return;
+        // Clone out of the list first: the action handlers need &mut self.
+        let (container, remote_dev) = match self.entry_at(idx) {
+            Some(Entry::Local(c)) => (Some(c.clone()), None),
+            Some(Entry::Remote(r)) => (None, Some(r.clone())),
+            None => return,
         };
         self.bottom.phase = BottomPhase::Browse;
+        if let Some(r) = remote_dev {
+            // The only remote action: a fresh rex server status.
+            if action == Action::Status {
+                self.spawn_remote_status(&r);
+            }
+            return;
+        }
+        let Some(container) = container else {
+            return;
+        };
         let target = shell_target(&container);
         match action {
             Action::Start => {
@@ -1530,12 +1740,20 @@ impl App {
                 }
             }
             Pane::Devboxes => {
-                // Row 0 of devboxes is the column header.
+                // Row 0 of devboxes is the column header; when remote
+                // devboxes are listed, a separator row follows the local ones
+                // (not selectable).
                 let abs_row = self.bottom.scroll + inner_row;
                 if abs_row >= 1 {
-                    let target_idx = abs_row - 1;
-                    if target_idx < self.containers.len() {
-                        self.selected = Some(target_idx);
+                    let row_idx = abs_row - 1;
+                    let local_len = self.containers.len();
+                    if row_idx < local_len {
+                        self.selected = Some(row_idx);
+                    } else if !self.remote.is_empty() && row_idx > local_len {
+                        let remote_idx = row_idx - local_len - 1;
+                        if remote_idx < self.remote.len() {
+                            self.selected = Some(local_len + remote_idx);
+                        }
                     }
                 }
             }
@@ -2041,6 +2259,7 @@ mod tests {
             state: "running".into(),
             status: "Up 1m".into(),
             workspace: "/ws".into(),
+            hostname: "devbox-demo".into(),
         }];
 
         // Click second image row (y = 10 border + 1 + 1 = 12).
@@ -2277,5 +2496,125 @@ mod tests {
         app.status = None;
         app.on_console_key(KeyCode::Char('v'), KeyModifiers::NONE); // v again clears
         assert!(app.console.as_ref().unwrap().sel_anchor.is_none());
+    }
+
+    // --- remote devboxes (combined bottom-pane list) -------------------------
+
+    fn local_container(name: &str) -> Container {
+        Container {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            state: "running".to_string(),
+            status: "Up 1m".to_string(),
+            workspace: format!("/ws/{name}"),
+            hostname: name.to_string(),
+        }
+    }
+
+    fn remote_devbox(hostname: &str, online: bool) -> RemoteDevbox {
+        RemoteDevbox {
+            hostname: hostname.to_string(),
+            dns_name: format!("{hostname}.tailnet.ts.net"),
+            tailscale_ip: "100.64.0.9".to_string(),
+            online,
+            probe: ProbeState::Unprobed,
+        }
+    }
+
+    #[test]
+    fn movement_and_entry_at_span_local_and_remote_rows() {
+        let mut app = App::new();
+        app.containers = vec![
+            local_container("devbox-a"),
+            local_container("devbox-b"),
+        ];
+        app.remote = vec![
+            remote_devbox("devbox-c", true),
+            remote_devbox("devbox-d", false),
+        ];
+        assert_eq!(app.entry_count(), 4);
+        assert!(matches!(app.entry_at(0), Some(Entry::Local(_))));
+        assert!(matches!(app.entry_at(1), Some(Entry::Local(_))));
+        assert!(matches!(app.entry_at(2), Some(Entry::Remote(_))));
+        assert!(matches!(app.entry_at(3), Some(Entry::Remote(_))));
+        assert!(app.entry_at(4).is_none());
+
+        // j/k walk the combined list and wrap at the ends.
+        app.selected = Some(0);
+        app.move_down();
+        app.move_down();
+        assert_eq!(app.selected, Some(2)); // first remote row
+        app.move_down();
+        app.move_down();
+        assert_eq!(app.selected, Some(0)); // wrapped
+        app.move_up();
+        assert_eq!(app.selected, Some(3)); // wrapped backwards
+    }
+
+    #[test]
+    fn mouse_click_maps_rows_across_the_separator() {
+        let mut app = App::new();
+        app.containers = vec![
+            local_container("devbox-a"),
+            local_container("devbox-b"),
+        ];
+        app.remote = vec![
+            remote_devbox("devbox-c", true),
+            remote_devbox("devbox-d", true),
+        ];
+        // Devboxes pane at y=20: inner rows are header (y=21), locals
+        // (y=22-23), separator (y=24), remotes (y=25-26).
+        app.pane_rects[3] = Rect::new(0, 20, 80, 10);
+        app.pane_rects[0] = Rect::new(0, 0, 80, 10);
+        app.pane_rects[1] = Rect::new(0, 10, 80, 5);
+        app.pane_rects[2] = Rect::new(0, 15, 80, 5);
+
+        app.on_mouse_click(5, 22);
+        assert_eq!(app.selected, Some(0));
+        app.on_mouse_click(5, 23);
+        assert_eq!(app.selected, Some(1));
+        // The separator row is not selectable: the cursor stays put.
+        app.on_mouse_click(5, 24);
+        assert_eq!(app.selected, Some(1));
+        app.on_mouse_click(5, 25);
+        assert_eq!(app.selected, Some(2)); // first remote
+        app.on_mouse_click(5, 26);
+        assert_eq!(app.selected, Some(3)); // second remote
+    }
+
+    #[test]
+    fn remote_row_menu_is_status_only() {
+        let mut app = App::new();
+        app.containers = vec![local_container("devbox-a")];
+        app.remote = vec![remote_devbox("devbox-b", true)];
+
+        // Remote row: only the rex status action.
+        app.selected = Some(1);
+        app.open_container_menu();
+        assert_eq!(app.bottom.menu, vec![Action::Status]);
+        assert_eq!(app.bottom.phase, BottomPhase::Menu);
+
+        // Local rows keep the full container action set.
+        app.selected = Some(0);
+        app.open_container_menu();
+        assert!(app.bottom.menu.contains(&Action::Rm));
+        assert!(app.bottom.menu.contains(&Action::Shell));
+    }
+
+    #[test]
+    fn remote_menu_status_action_routes_to_rex() {
+        let mut app = App::new();
+        app.remote = vec![remote_devbox("devbox-b", true)];
+        app.selected = Some(0);
+        app.open_container_menu();
+        // Run the (single) menu action: it must not panic and must land back
+        // in Browse with a pending background status fetch.
+        app.run_menu_action();
+        assert_eq!(app.bottom.phase, BottomPhase::Browse);
+        assert!(app.pending.is_some());
+        // Let the spawned rex call finish so the test does not leak threads
+        // holding the sender (the outcome is discarded anyway).
+        std::thread::sleep(Duration::from_millis(50));
+        while app.rx.try_recv().is_ok() {}
     }
 }

@@ -7,12 +7,13 @@ use ratatui::{
 };
 
 use crate::app::{
-    App, BottomPhase, BottomView, DocKind, ImagePickView, OutputMsg, Pane, TopPhase,
+    App, BottomPhase, BottomView, DocKind, Entry, ImagePickView, OutputMsg, Pane, TopPhase,
 };
 use crate::browser::{DirBrowser, Preview};
 use crate::docker::Container;
 use crate::images::DevboxImage;
 use crate::prune::{Category, Item, Phase, Plan, PruneResult, PruneView};
+use crate::remote::{self, ProbeState, RemoteDevbox};
 
 fn state_style(state: &str) -> Style {
     match state {
@@ -89,8 +90,9 @@ fn render_panes(frame: &mut Frame, app: &mut App, body: Rect) {
     }
     match app.bottom.phase {
         BottomPhase::Menu => {
-            if let Some(c) = app.selected.and_then(|i| app.containers.get(i)) {
-                let lines = menu_lines(&app.bottom, c);
+            // The selected row may be a local container or a remote devbox.
+            if let Some(entry) = app.selected.and_then(|i| app.entry_at(i)) {
+                let lines = menu_lines(&app.bottom, entry);
                 render_popup(frame, body, " actions ", lines);
             }
         }
@@ -608,9 +610,13 @@ fn render_devboxes_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if app.containers.is_empty() {
-        let message =
-            "No devbox containers.\n\nStart one from the workspaces pane (enter).";
+    if app.containers.is_empty() && app.remote.is_empty() {
+        let mut message = String::from(
+            "No devbox containers.\n\nStart one from the workspaces pane (enter).",
+        );
+        if let Some(err) = &app.remote_error {
+            message.push_str(&format!("\n\nremote devboxes: {}", trunc(err, 96)));
+        }
         app.bottom.scroll = 0;
         frame.render_widget(Paragraph::new(message), inner);
         return;
@@ -625,11 +631,32 @@ fn render_devboxes_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     ]);
     let mut rows: Vec<Line> = vec![header];
     let mut cursor_row = None;
+    let local_len = app.containers.len();
     for (idx, c) in app.containers.iter().enumerate() {
         if Some(idx) == app.selected {
             cursor_row = Some(rows.len());
         }
         rows.push(devbox_line(c, Some(idx) == app.selected));
+    }
+    // Remote devboxes (devboxes running on other tailnet machines) follow
+    // behind a separator; when discovery failed, note why instead.
+    if !app.remote.is_empty() {
+        rows.push(Line::from(Span::styled(
+            " ── remote (tailscale) ──",
+            dim_bold,
+        )));
+        for (i, r) in app.remote.iter().enumerate() {
+            let idx = local_len + i;
+            if Some(idx) == app.selected {
+                cursor_row = Some(rows.len());
+            }
+            rows.push(remote_devbox_line(r, Some(idx) == app.selected));
+        }
+    } else if let Some(err) = &app.remote_error {
+        rows.push(Line::from(Span::styled(
+            format!(" remote devboxes unavailable: {}", trunc(err, 48)),
+            Style::new().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+        )));
     }
 
     // Keep the cursor row inside the visible window.
@@ -672,6 +699,76 @@ fn devbox_line(c: &Container, cursor: bool) -> Line<'static> {
         }
     }
     Line::from(spans)
+}
+
+/// One remote devbox row: same columns as a local container, with the
+/// tailnet peer state (online/offline), the rex probe result (sessions,
+/// uptime, or why it is unreachable) and the rex HTTPS URL in place of the
+/// workspace.
+fn remote_devbox_line(r: &RemoteDevbox, cursor: bool) -> Line<'static> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let (state, state_style) = if r.online {
+        ("online", Style::new().fg(Color::Green))
+    } else {
+        ("offline", Style::new().fg(Color::DarkGray))
+    };
+    // Offline peers are never probed; their last result is stale by definition.
+    let (status, status_style) = if !r.online {
+        ("-".to_string(), Style::new().fg(Color::DarkGray))
+    } else {
+        match &r.probe {
+            ProbeState::Unprobed => ("probing…".to_string(), Style::new().fg(Color::Yellow)),
+            ProbeState::Ok {
+                sessions,
+                started_at,
+                ..
+            } => (uptime_summary(*sessions, started_at), Style::new()),
+            ProbeState::Unreachable(msg) => (trunc(msg, 22), Style::new().fg(Color::Red)),
+        }
+    };
+    let url = match &r.probe {
+        ProbeState::Ok { url, .. } => url.clone(),
+        _ => format!("https://{}", r.dns_name),
+    };
+    let mut spans = vec![
+        Span::styled(
+            format!(" {:<24}", trunc(&r.hostname, 24)),
+            Style::new(),
+        ),
+        Span::styled(format!("{:<8}", state), state_style),
+        Span::styled(format!(" {:<22}", trunc(&status, 22)), status_style),
+        Span::styled(format!(" {}", trunc(&url, 60)), dim),
+    ];
+    if cursor {
+        for span in &mut spans {
+            span.style = span.style.add_modifier(Modifier::REVERSED);
+        }
+    }
+    Line::from(spans)
+}
+
+/// "2 sess · up 5h 12m" summary for a probed remote devbox (the uptime half
+/// is skipped when `started_at` is missing or unparseable).
+fn uptime_summary(sessions: usize, started_at: &str) -> String {
+    let mut parts = vec![format!("{sessions} sess")];
+    if let Some(start) = remote::started_unix(started_at) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(start);
+        parts.push(format!("up {}", format_duration((now - start).max(0))));
+    }
+    parts.join(" · ")
+}
+
+/// Compact duration: "42s", "12m", "5h 12m"… capped at days ("3d 4h").
+fn format_duration(secs: i64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+        s => format!("{}d {}h", s / 86_400, (s % 86_400) / 3600),
+    }
 }
 
 // --- popups ------------------------------------------------------------------
@@ -727,13 +824,34 @@ fn image_pick_lines(pick: &ImagePickView) -> Vec<Line<'static>> {
     lines
 }
 
-fn menu_lines(menu: &BottomView, c: &Container) -> Vec<Line<'static>> {
+fn menu_lines(menu: &BottomView, entry: Entry<'_>) -> Vec<Line<'static>> {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let dim = Style::new().fg(Color::DarkGray);
+    let (name, remote, ip) = match entry {
+        Entry::Local(c) => (c.name.as_str(), false, ""),
+        Entry::Remote(r) => (r.hostname.as_str(), true, r.tailscale_ip.as_str()),
+    };
     let mut lines = vec![Line::from(Span::styled(
-        format!("Actions for {}", c.name),
+        if remote {
+            format!("Actions for {name} (remote)")
+        } else {
+            format!("Actions for {name}")
+        },
         bold,
     ))];
+    if remote {
+        let ip_note = if ip.is_empty() {
+            String::new()
+        } else {
+            format!(" ({ip})")
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                " runs on another tailnet machine{ip_note}; docker actions live there"
+            ),
+            dim,
+        )));
+    }
     for (i, action) in menu.menu.iter().enumerate() {
         let selected = i == menu.menu_cursor;
         let label_style = if selected {
@@ -1162,4 +1280,99 @@ fn render_popup(frame: &mut Frame, body: Rect, title: &str, lines: Vec<Line>) {
         .title(title)
         .border_style(Style::new().fg(Color::Yellow));
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{CompletedFrame, Terminal};
+
+    /// The rendered screen as plain text (one string per row).
+    fn screen(completed: &CompletedFrame<'_>) -> String {
+        let buf = completed.buffer;
+        let area = buf.area;
+        (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' '))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn local(name: &str) -> Container {
+        Container {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            state: "running".to_string(),
+            status: "Up 5m".to_string(),
+            workspace: format!("/ws/{name}"),
+            hostname: name.to_string(),
+        }
+    }
+
+    fn remote(hostname: &str, online: bool, probe: ProbeState) -> RemoteDevbox {
+        RemoteDevbox {
+            hostname: hostname.to_string(),
+            dns_name: format!("{hostname}.tailnet.ts.net"),
+            tailscale_ip: "100.64.0.9".to_string(),
+            online,
+            probe,
+        }
+    }
+
+    #[test]
+    fn devboxes_pane_renders_local_remote_and_separator() {
+        let mut app = App::new();
+        app.containers = vec![local("devbox-local")];
+        app.remote = vec![
+            remote(
+                "devbox-remote-a",
+                true,
+                ProbeState::Ok {
+                    url: "https://devbox-remote-a.tailnet.ts.net".to_string(),
+                    sessions: 1,
+                    started_at: "2020-01-01T00:00:00Z".to_string(),
+                },
+            ),
+            remote("devbox-remote-b", false, ProbeState::Unprobed),
+        ];
+        // Tall enough that every row of the bottom pane stays in view.
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(110, 40)).unwrap();
+        let completed = term.draw(|f| render(f, &mut app)).unwrap();
+        let text = screen(&completed);
+        assert!(text.contains("devbox-local"));
+        assert!(text.contains("── remote (tailscale) ──"));
+        // Probed peer: online, session count, HTTPS URL.
+        assert!(text.contains("devbox-remote-a"));
+        assert!(text.contains("online"));
+        assert!(text.contains("1 sess"));
+        assert!(text.contains("https://devbox-remote-a.tailnet.ts.net"));
+        // Offline peer: state and empty status.
+        assert!(text.contains("devbox-remote-b"));
+        assert!(text.contains("offline"));
+    }
+
+    #[test]
+    fn devboxes_pane_notes_remote_discovery_failure() {
+        let mut app = App::new();
+        app.containers = vec![local("devbox-local")];
+        app.remote_error = Some("tailscale status failed: not logged in".to_string());
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(110, 40)).unwrap();
+        let completed = term.draw(|f| render(f, &mut app)).unwrap();
+        let text = screen(&completed);
+        assert!(text.contains("devbox-local"));
+        assert!(text.contains("remote devboxes unavailable"));
+    }
+
+    #[test]
+    fn devboxes_pane_empty_state_mentions_remote_error() {
+        let mut app = App::new();
+        app.remote_error = Some("failed to run tailscale: no such file".to_string());
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(110, 40)).unwrap();
+        let completed = term.draw(|f| render(f, &mut app)).unwrap();
+        let text = screen(&completed);
+        assert!(text.contains("No devbox containers"));
+        assert!(text.contains("failed to run tailscale"));
+    }
 }

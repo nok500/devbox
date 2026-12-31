@@ -11,10 +11,13 @@ pub struct Container {
     pub status: String,
     /// Value of the devbox.workspace label ("" when absent).
     pub workspace: String,
+    /// Value of the devbox.hostname label ("" when absent): the container's
+    /// Tailscale hostname. Remote-devbox discovery skips tailnet peers
+    /// matching a local name or hostname (see `remote::discover`).
+    pub hostname: String,
 }
 
-const PS_FORMAT: &str =
-    "{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label \"devbox.workspace\"}}";
+const PS_FORMAT: &str = "{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label \"devbox.workspace\"}}\t{{.Label \"devbox.hostname\"}}";
 
 /// Run `docker <args>` and return stdout, or the trimmed stderr on failure.
 fn docker_run(args: &[&str]) -> Result<String, String> {
@@ -47,6 +50,10 @@ fn image_id12(raw: &str) -> String {
 /// `docker ps -a --filter label=devbox.managed=true`. The {{.Label}} template
 /// function extracts individual labels safely (values may contain commas,
 /// which the JSON output's joined Labels string would mangle).
+///
+/// Containers created before the `devbox.hostname` label existed report an
+/// empty hostname; remote discovery also dedups by container name, which
+/// equals the Tailscale hostname under the default naming.
 pub fn list() -> Result<Vec<Container>, String> {
     let out = Command::new("docker")
         .args(["ps", "-a", "--filter", "label=devbox.managed=true", "--format", PS_FORMAT])
@@ -65,7 +72,7 @@ pub fn list() -> Result<Vec<Container>, String> {
             continue;
         }
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 5 {
+        if fields.len() < 6 {
             continue;
         }
         containers.push(Container {
@@ -74,6 +81,7 @@ pub fn list() -> Result<Vec<Container>, String> {
             state: fields[2].to_string(),
             status: fields[3].to_string(),
             workspace: fields[4].to_string(),
+            hostname: fields[5].to_string(),
         });
     }
     containers.sort_by(|a, b| a.name.cmp(&b.name));
