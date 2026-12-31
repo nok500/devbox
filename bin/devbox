@@ -37,7 +37,9 @@ Commands:
                                  e.g. devbox-artex-my-app; plain devbox-<project-name>
                                  on the base image)
     --image <name:tag>           Container image to use (skips interactive image picker;
-                                 shorthand like devbox-rea:latest pulls from GHCR if not local)
+                                 shorthand like devbox-rea:latest pulls from GHCR if not
+                                 local; without a project .devcontainer/, the matching
+                                 templates/<name>/ config becomes the base)
     -y, --yes                    Skip interactive image selection and use default image
     --pull                       Always pull the latest image from registry before starting
     --ssh-agent                  Forward host $SSH_AUTH_SOCK into the container
@@ -369,6 +371,8 @@ project_has_devcontainer() {
 
 # Build a temporary strict-JSON devcontainer config combining a base config
 # with the container name, image, and dynamic Docker mount strings (including kernel-enforced `readonly` mounts).
+# base_from_repo marks repo-provided base configs (default/template fallback):
+# their image field is only a default, so the effective image always wins.
 build_runtime_config() {
     local base_config="$1"
     local out_file="$2"
@@ -377,9 +381,10 @@ build_runtime_config() {
     local enable_tailscaled="$5"
     local image_name="$6"
     local force_image_override="$7"
-    shift 7
+    local base_from_repo="$8"
+    shift 8
 
-    python3 - "$base_config" "$out_file" "$image_name" "$force_image_override" "$DEFAULT_TEMPLATE" "$container_name" "$ts_hostname" "$enable_tailscaled" "$@" <<'PY'
+    python3 - "$base_config" "$out_file" "$image_name" "$force_image_override" "$base_from_repo" "$container_name" "$ts_hostname" "$enable_tailscaled" "$@" <<'PY'
 import json
 import os
 import re
@@ -389,7 +394,7 @@ base_config = sys.argv[1]
 out_file = sys.argv[2]
 image_name = sys.argv[3]
 force_image_override = sys.argv[4] == "true"
-default_template = sys.argv[5]
+base_from_repo = sys.argv[5] == "true"
 container_name = sys.argv[6]
 ts_hostname = sys.argv[7]
 enable_tailscaled = sys.argv[8]
@@ -450,8 +455,9 @@ if isinstance(data.get("dockerFile"), str) and not os.path.isabs(data["dockerFil
 if isinstance(data.get("context"), str) and not os.path.isabs(data["context"]):
     data["context"] = os.path.normpath(os.path.join(cfg_dir, data["context"]))
 
-# Apply image override when using the default template or explicit --image
-if image_name and (force_image_override or os.path.abspath(base_config) == os.path.abspath(default_template)):
+# Apply image override when using a repo-provided base config (default or
+# template fallback: its image field is only a default) or explicit --image
+if image_name and (force_image_override or base_from_repo):
     data["image"] = image_name
     if force_image_override:
         data.pop("build", None)
@@ -1042,6 +1048,7 @@ cmd_up() {
 
     local base_config
     base_config="$(project_devcontainer_path "$workspace")"
+    local base_from_repo="false"
 
     local effective_image="${image_override:-$DEVBOX_IMAGE}"
     local force_image_override="false"
@@ -1115,8 +1122,25 @@ cmd_up() {
 
     if [[ -z "$base_config" ]]; then
         ensure_image "$effective_image" "$force_pull" "$auto_build"
-        base_config="$DEFAULT_TEMPLATE"
-        log "Using default devbox template for ${workspace} (image: ${effective_image})"
+        # No project config: fall back to the local template matching the
+        # image component (devbox-artex:latest -> templates/artex/), so
+        # template-specific runArgs/remoteEnv (e.g. ARTEX_LLM_*) apply
+        # without `devbox init --template`. Base/unknown images keep the
+        # default template.
+        local component
+        component="$(image_name_component "$effective_image")"
+        local template_config=""
+        if [[ -n "$component" ]]; then
+            template_config="${REPO_ROOT}/templates/${component}/.devcontainer/devcontainer.json"
+        fi
+        base_from_repo="true"
+        if [[ -n "$template_config" && -f "$template_config" ]]; then
+            base_config="$template_config"
+            log "Using templates/${component} devcontainer config for ${workspace} (image: ${effective_image})"
+        else
+            base_config="$DEFAULT_TEMPLATE"
+            log "Using default devbox template for ${workspace} (image: ${effective_image})"
+        fi
     else
         if [[ "$force_image_override" == "true" ]]; then
             ensure_image "$effective_image" "$force_pull" "$auto_build"
@@ -1275,7 +1299,7 @@ PY
     local tmp_config
     tmp_config="$(mktemp /tmp/devbox-config.XXXXXX.json)"
     trap 'rm -f "${tmp_config:-}"' RETURN
-    build_runtime_config "$base_config" "$tmp_config" "$container_name" "$ts_hostname" "$use_tailscaled" "$effective_image" "$force_image_override" "${extra_mounts[@]}"
+    build_runtime_config "$base_config" "$tmp_config" "$container_name" "$ts_hostname" "$use_tailscaled" "$effective_image" "$force_image_override" "$base_from_repo" "${extra_mounts[@]}"
     up_args+=(--override-config "$tmp_config")
 
     log "Starting dev container '${container_name}' for '${workspace}' (Tailscale node: ${ts_hostname})..."

@@ -369,6 +369,12 @@ Run any template directly (shorthand `devbox-<name>:latest` automatically pulls 
 devbox up /path/to/project --image=devbox-rea:latest
 ```
 
+When the project has no `.devcontainer/devcontainer.json` of its own,
+`devbox up` uses the matching `templates/<name>/` config as the base — so
+the template's `runArgs` and `remoteEnv` (e.g. the artex `ARTEX_LLM_*`
+forwarding) apply without `devbox init`. A project config, once present,
+always takes precedence.
+
 ### ARTEX platform template
 
 The `artex` template runs the [ARTEX](https://github.com/BaaRai/ARTEX)
@@ -432,10 +438,10 @@ service on the host's `localhost:11434` is `host.docker.internal:11434`
 inside the devbox. LAN endpoints (llama-server, vLLM, …) work the same way:
 `ARTEX_LLM_BASE_URL=http://192.168.1.50:8080/v1`. Both the var forwarding
 and the gateway mapping live in the template's devcontainer config —
-`devbox init <project> --template artex` copies it into the project (a
-project without `.devcontainer/` falls back to the default template: the
-platform still boots from the image's hooks, but `ARTEX_LLM_*` vars never
-reach it). Container→host connections must also be allowed by the host
+`devbox up` picks it up automatically when the project has no
+`.devcontainer/` of its own (a project config always wins; use
+`devbox init <project> --template artex` to copy the artex config into
+the project). Container→host connections must also be allowed by the host
 firewall (docker bridge → host port). For hosted providers, the generic
 credential names are opt-in passthrough — they are not artex-specific and
 are never forwarded automatically:
