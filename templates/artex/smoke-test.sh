@@ -12,7 +12,20 @@ done
 test -x "${HOME}/.local/share/artex/artex" || fail "artex server binary missing from ~/.local/share/artex"
 test -d "${HOME}/.local/share/artex/skills" || fail "artex skills missing from ~/.local/share/artex"
 test -x /etc/devbox/boot.d/10-artex-platform.sh || fail "platform boot hook missing"
+test -x /etc/devbox/boot.d/15-artex-llm.sh || fail "LLM boot hook missing"
 test -x /etc/devbox/boot.d/20-artex-mcp.sh || fail "MCP boot hook missing"
+
+# --- LLM env config (stands in for a local model endpoint) --------------------
+# The Docker bridge gateway acts as the model endpoint host: nothing is ever
+# dialed by the assertions below (saving a profile only needs the private-endpoint
+# guard to accept the route), and host.docker.internal does not resolve under a
+# bare `docker run` like CI uses — the default-route gateway IP does.
+GW_IP="$(ip route | awk '/default/ {print $3; exit}')"
+[[ -n "$GW_IP" ]] || fail "could not determine the default-route gateway IP"
+export ARTEX_LLM_PROVIDER=ollama
+export ARTEX_LLM_MODEL=llama3.2
+export ARTEX_LLM_BASE_URL="http://${GW_IP}:11434/v1"
+export ARTEX_LLM_CONTEXT_WINDOW_K=8
 
 # --- full platform boot through the control script --------------------------
 # (capture command output before grep: `grep -q` exits early and pipefail
@@ -36,6 +49,72 @@ op_jwt="$(cat "${HOME}/.local/state/artex/operator-token" 2>/dev/null || true)"
 grep -Eq '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$' <<<"${op_jwt}" || fail "operator token missing or not a JWT"
 creds_out="$(artex credentials)"
 grep -q "ARTEX" <<<"${creds_out}" || fail "credentials output missing the admin username"
+
+# --- LLM env bootstrap + profile auto-apply ------------------------------------
+# The server reads ARTEX_LLM_* at startup (agent.FromEnv); the boot hook then
+# saves the same config as the "default" profile (needed for context_window_k,
+# which the env bootstrap cannot express).
+llm_env_log=""
+for _ in $(seq 1 20); do
+    llm_env_log="$(grep -F '[engine] LLM configured from env' "${HOME}/.local/state/artex/artex.log" 2>/dev/null | tail -n1 || true)"
+    [[ -n "${llm_env_log}" ]] && break
+    sleep 0.5
+done
+grep -q "ollama / llama3.2" <<<"${llm_env_log}" || fail "env LLM bootstrap not logged (got: ${llm_env_log:-<nothing>})"
+
+# cmd_start must derive the private-endpoint allowlist from ARTEX_LLM_BASE_URL
+# into the server process env — the profile save below only succeeds with it.
+srv_pid="$(cat "${HOME}/.local/state/artex/artex.pid")"
+srv_environ="$(tr '\0' '\n' < "/proc/${srv_pid}/environ" 2>/dev/null || true)"
+grep -q "ARTEX_LLM_PRIVATE_ENDPOINTS=${GW_IP}:11434" <<<"${srv_environ}" \
+    || fail "private-endpoint allowlist not derived into the server env"
+
+hook_out="$(/etc/devbox/boot.d/15-artex-llm.sh)"
+grep -q "LLM profile applied" <<<"${hook_out}" || fail "LLM hook did not apply the env config (got: ${hook_out})"
+
+profiles_json="$(curl -sf -H "Authorization: Bearer ${op_jwt}" http://127.0.0.1:8787/api/llm/profiles)"
+jq -e --arg base "${ARTEX_LLM_BASE_URL}" '
+    (.profiles | length) == 1
+    and .profiles[0].name == "default"
+    and .profiles[0].format == "ollama"
+    and .profiles[0].model == "llama3.2"
+    and .profiles[0].base_url == $base
+    and .profiles[0].context_window_k == 8
+' <<<"${profiles_json}" >/dev/null || fail "saved LLM profile wrong: ${profiles_json}"
+
+# auto mode never clobbers: a second run skips and keeps exactly one profile
+hook_out2="$(/etc/devbox/boot.d/15-artex-llm.sh)"
+grep -q "already saved" <<<"${hook_out2}" || fail "LLM hook re-run did not skip (got: ${hook_out2})"
+curl -sf -H "Authorization: Bearer ${op_jwt}" http://127.0.0.1:8787/api/llm/profiles \
+    | jq -e '(.profiles | length) == 1' >/dev/null || fail "LLM hook re-run duplicated the profile"
+
+# --force re-applies over the existing profile (still one, same settings)
+artex llm apply --force >/dev/null
+curl -sf -H "Authorization: Bearer ${op_jwt}" http://127.0.0.1:8787/api/llm/profiles \
+    | jq -e '(.profiles | length) == 1 and .profiles[0].context_window_k == 8' >/dev/null \
+    || fail "llm apply --force did not re-apply cleanly"
+
+llm_status="$(artex llm status)"
+grep -q "ollama / llama3.2" <<<"${llm_status}" || fail "llm status missing the engine line"
+grep -q "llama3.2" <<<"${llm_status}" || fail "llm status missing the saved profile"
+
+# the hook stays silent without explicit ARTEX_LLM_* config — bare cloud keys
+# are handled by the server env bootstrap alone
+hook_silent="$(env -u ARTEX_LLM_PROVIDER -u ARTEX_LLM_MODEL -u ARTEX_LLM_BASE_URL \
+    -u ARTEX_LLM_PROXY -u ARTEX_LLM_API_KEY -u ARTEX_LLM_CUSTOM_HEADERS \
+    -u ARTEX_LLM_STREAM -u ARTEX_LLM_CONTEXT_WINDOW_K /etc/devbox/boot.d/15-artex-llm.sh)"
+[[ -z "${hook_silent}" ]] || fail "LLM hook was not silent without config (got: ${hook_silent})"
+hook_keys="$(env -u ARTEX_LLM_PROVIDER -u ARTEX_LLM_MODEL -u ARTEX_LLM_BASE_URL \
+    -u ARTEX_LLM_PROXY -u ARTEX_LLM_API_KEY -u ARTEX_LLM_CUSTOM_HEADERS \
+    -u ARTEX_LLM_STREAM -u ARTEX_LLM_CONTEXT_WINDOW_K \
+    OPENAI_API_KEY=sk-smoke /etc/devbox/boot.d/15-artex-llm.sh)"
+[[ -z "${hook_keys}" ]] || fail "LLM hook triggered on a bare API key (got: ${hook_keys})"
+
+# llm test dials the endpoint for real; the fake gateway has no model server,
+# so it must fail cleanly instead of passing or crashing the script
+if artex llm test >/dev/null 2>&1; then
+    fail "llm test unexpectedly passed against a dead endpoint"
+fi
 
 # --- live MCP bridge against the running platform ---------------------------
 mcp_out="$(printf '%s\n%s\n' \

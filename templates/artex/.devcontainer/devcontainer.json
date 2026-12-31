@@ -9,6 +9,8 @@
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind,consistency=cached",
   "runArgs": [
     "--init",
+    "--add-host",
+    "host.docker.internal:host-gateway",
     "--label",
     "devbox.managed=true"
   ],
@@ -17,6 +19,12 @@
     "ARTEX_URL": "${localEnv:ARTEX_URL}",
     "ARTEX_TOKEN": "${localEnv:ARTEX_TOKEN}",
     "ARTEX_NO_AUTO_SETUP": "${localEnv:ARTEX_NO_AUTO_SETUP}",
+    "ARTEX_LLM_PROVIDER": "${localEnv:ARTEX_LLM_PROVIDER}",
+    "ARTEX_LLM_MODEL": "${localEnv:ARTEX_LLM_MODEL}",
+    "ARTEX_LLM_BASE_URL": "${localEnv:ARTEX_LLM_BASE_URL}",
+    "ARTEX_LLM_PROXY": "${localEnv:ARTEX_LLM_PROXY}",
+    "ARTEX_LLM_API_KEY": "${localEnv:ARTEX_LLM_API_KEY}",
+    "ARTEX_LLM_CONTEXT_WINDOW_K": "${localEnv:ARTEX_LLM_CONTEXT_WINDOW_K}",
     "REX_TAILSCALE_HOSTNAME": "${localEnv:REX_TAILSCALE_HOSTNAME}",
     "REX_TAILSCALE_TAGS": "${localEnv:REX_TAILSCALE_TAGS}",
     "REX_TAILSCALE_CONTROL_URL": "${localEnv:REX_TAILSCALE_CONTROL_URL}",

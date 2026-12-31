@@ -1,4 +1,4 @@
-# devbox: isolated agent containers
+# devbox: isolated agent containers > tailscale > rex-server clients
 
 A reusable [Development Containers (`containers.dev`)](https://containers.dev/) setup for running local coding agent sessions safely isolated from your host OS.
 
@@ -33,8 +33,9 @@ Every container boots with:
 │   │   ├── Dockerfile                             # Base + ARTEX pentest platform (server, MCP bridge, PostgreSQL) & Linux RE tools (devbox-artex)
 │   │   ├── scripts/
 │   │   │   ├── 10-artex-platform.sh               # Boot hook: start the local ARTEX platform (skipped when ARTEX_URL is set)
+│   │   │   ├── 15-artex-llm.sh                    # Boot hook: auto-apply ARTEX_LLM_* env config as the default profile
 │   │   │   ├── 20-artex-mcp.sh                    # Boot hook registering artex-mcp-server into OpenCode & Pi
-│   │   │   └── artex                              # artex control script (start/stop/status/logs/token/url)
+│   │   │   └── artex                              # artex control script (start/stop/status/logs/token/url/llm)
 │   │   ├── smoke-test.sh                          # CI verification test for devbox-artex
 │   │   └── .devcontainer/
 │   │       └── devcontainer.json                  # Standard containers.dev config (devbox-artex)
@@ -392,8 +393,9 @@ artex url           # console URLs: inside the devbox, from the host, via tailsc
 Open the **from host** URL in your host browser — the container IP is
 routable over the Docker bridge, and no host port is published, so several
 artex devboxes can run side by side. Log in as `ARTEX` with the password
-above, then add an LLM provider under **System → LLM** before creating
-tasks. Prefer your own admin password from the start? Set
+above, then configure an LLM (next section, or **System → LLM** in the
+console) before creating tasks. Prefer your own admin password from the
+start? Set
 `ARTEX_NO_AUTO_SETUP=1` (host env or `.env`, before `devbox up`) and claim
 `/setup` yourself with the token from `artex token`. The control script
 covers the rest:
@@ -406,9 +408,72 @@ covers the rest:
 | `artex credentials` | Console login (admin password) + operator JWT location |
 | `artex token` | Re-print the recorded one-time `/setup` token |
 | `artex url` | Console URLs (container IP + tailscale IP when available) |
+| `artex llm status` | LLM env config, engine state and saved profiles |
+| `artex llm apply [--force]` | Save the `ARTEX_LLM_*` env config as the default profile (auto mode skips when profiles exist) |
+| `artex llm test` | Send a real completion request to the saved config |
 
 Override the defaults with `ARTEX_BIND_ADDR` (default `0.0.0.0:8787`) and
 `ARTEX_PROXY_ADDR` (traffic-capture proxy, default `127.0.0.1:8788`).
+
+**LLM configuration.** The engine needs a model. Set `ARTEX_LLM_*` vars in
+the host `.env` (or a per-project `.env.devbox`) and they reach the devbox on
+every boot:
+
+```bash
+# .env — a local Ollama on the host machine
+ARTEX_LLM_PROVIDER=ollama
+ARTEX_LLM_MODEL=llama3.2
+ARTEX_LLM_BASE_URL=http://host.docker.internal:11434/v1
+ARTEX_LLM_CONTEXT_WINDOW_K=8
+```
+
+The template maps `host.docker.internal` to the Docker host gateway, so a
+service on the host's `localhost:11434` is `host.docker.internal:11434`
+inside the devbox. LAN endpoints (llama-server, vLLM, …) work the same way:
+`ARTEX_LLM_BASE_URL=http://192.168.1.50:8080/v1`. Both the var forwarding
+and the gateway mapping live in the template's devcontainer config —
+`devbox init <project> --template artex` copies it into the project (a
+project without `.devcontainer/` falls back to the default template: the
+platform still boots from the image's hooks, but `ARTEX_LLM_*` vars never
+reach it). Container→host connections must also be allowed by the host
+firewall (docker bridge → host port). For hosted providers, the generic
+credential names are opt-in passthrough — they are not artex-specific and
+are never forwarded automatically:
+
+```bash
+# .env — hosted Anthropic / OpenAI
+DEVBOX_PASSTHROUGH_ENV="ANTHROPIC_API_KEY"
+ARTEX_LLM_PROVIDER=anthropic
+ARTEX_LLM_MODEL=<model-id>
+```
+
+The config is applied in two layers:
+
+1. **Env bootstrap** — the `ARTEX_LLM_*` vars reach the server process, so
+   the engine works immediately at startup (`ARTEX_LLM_PROVIDER`, `_MODEL`,
+   `_BASE_URL`, `_PROXY`, `_API_KEY` — bedrock-gateway only,
+   `_CUSTOM_HEADERS`, `_STREAM`; credentials via the passthrough vars above).
+2. **Default profile** — once the instance is initialized, the
+   `15-artex-llm.sh` boot hook saves the same config through `POST /api/llm`.
+   That is what makes it visible in the console and what sets
+   `ARTEX_LLM_CONTEXT_WINDOW_K` — the env bootstrap cannot express it, and a
+   local model left at the 200K default overflows before compaction. Auto
+   apply only happens on a fresh instance (no profiles saved), so console
+   edits are never clobbered by a reboot; re-apply the env config over them
+   with `artex llm apply --force`. Inspect with `artex llm status`, verify
+   the endpoint with `artex llm test` (sends a real completion).
+
+ARTEX refuses model requests to private/loopback endpoints unless their
+exact `host:port` is allowlisted. The template derives the
+`ARTEX_LLM_BASE_URL` host:port automatically and merges it into the
+server's `ARTEX_LLM_PRIVATE_ENDPOINTS` — no manual allowlist step for local
+models. Public endpoints are never blocked, so the merge is always safe.
+
+A saved config wins over the env vars at server restart, and the console
+stays the source of truth. When running local models, size them per
+ARTEX's [local-models doc](https://github.com/BaaRai/ARTEX/blob/main/docs/local-models.md)
+— parallel slots ≈ workers + 3, prompt budget and `run_seconds` — those are
+console settings the template does not automate.
 
 **Pentesting your own APKs.** Build the app as usual (e.g. `./gradlew
 assembleDebug`), then either let ARTEX agents ingest it (the `android_apk`

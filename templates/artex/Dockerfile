@@ -56,7 +56,7 @@ RUN mise use -g go@latest \
 
 # Boot hooks (local platform start + MCP registration) and the artex control
 # script. Installed last so script edits reuse cached build layers.
-COPY --chmod=0755 scripts/10-artex-platform.sh scripts/20-artex-mcp.sh /etc/devbox/boot.d/
+COPY --chmod=0755 scripts/10-artex-platform.sh scripts/15-artex-llm.sh scripts/20-artex-mcp.sh /etc/devbox/boot.d/
 COPY --chown=dev:dev --chmod=0755 scripts/artex "${HOME}/.local/bin/artex"
 
 WORKDIR /workspaces

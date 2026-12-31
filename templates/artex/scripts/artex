@@ -23,6 +23,10 @@
 #   token            print the recorded one-time /setup token
 #   credentials      show the console login and operator JWT locations
 #   url              print the console URLs
+#   llm status       show LLM env config, engine state and saved profiles
+#   llm apply [--force]  save the ARTEX_LLM_* env config as the default profile
+#                      (auto mode skips when profiles exist; --force overwrites)
+#   llm test         send a real request to the saved LLM config
 #
 set -euo pipefail
 
@@ -40,7 +44,7 @@ log() { printf '[artex] %s\n' "$*"; }
 warn() { printf '[artex] WARNING: %s\n' "$*" >&2; }
 die() { printf '[artex] ERROR: %s\n' "$*" >&2; exit 1; }
 
-usage() { sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,29p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # --- derived values ----------------------------------------------------------
 
@@ -162,6 +166,172 @@ capture_setup_token() {
         log "one-time /setup token:  ${tok}"
         log "(claim it at ${console_url}/setup to set the admin password; also in: artex token)"
     fi
+}
+
+# --- LLM configuration ---------------------------------------------------------
+
+# Env vars the server's startup bootstrap (agent.FromEnv) reads; forwarded to
+# the server process when set. ARTEX_LLM_CONTEXT_WINDOW_K is devbox-only: the
+# env bootstrap cannot express it, `artex llm apply` maps it onto the profile
+# API payload instead (so it is deliberately not in this list).
+llm_env_names=(
+    ARTEX_LLM_PROVIDER
+    ARTEX_LLM_MODEL
+    ARTEX_LLM_BASE_URL
+    ARTEX_LLM_PROXY
+    ARTEX_LLM_API_KEY
+    ARTEX_LLM_CUSTOM_HEADERS
+    ARTEX_LLM_STREAM
+    ANTHROPIC_API_KEY
+    OPENAI_API_KEY
+)
+
+# True when at least one explicit ARTEX_LLM_* var is set — the trigger for
+# auto-applying a profile at boot (hook 15-artex-llm.sh). Bare
+# ANTHROPIC_API_KEY/OPENAI_API_KEY do not trigger: the server env bootstrap
+# already picks those up at start, and there is no provider or model to write
+# into a profile from them alone.
+llm_configured() {
+    local var
+    for var in ARTEX_LLM_PROVIDER ARTEX_LLM_MODEL ARTEX_LLM_BASE_URL \
+               ARTEX_LLM_PROXY ARTEX_LLM_API_KEY ARTEX_LLM_CUSTOM_HEADERS \
+               ARTEX_LLM_STREAM ARTEX_LLM_CONTEXT_WINDOW_K; do
+        [[ -n "${!var:-}" ]] && return 0
+    done
+    return 1
+}
+
+# Prints host:port of an http(s) URL, defaulting the port per scheme (the
+# private-endpoint allowlist matches exact host:port entries; portless
+# entries are skipped by ARTEX). Returns 1 when unparseable or not http(s).
+url_hostport() {
+    local u="$1" scheme hostport host port rest
+    [[ "$u" =~ ^([a-zA-Z][a-zA-Z0-9+.-]*)://([^/?#]+) ]] || return 1
+    scheme="${BASH_REMATCH[1]}"
+    case "$scheme" in
+        http|https) ;;
+        *) return 1 ;;
+    esac
+    hostport="${BASH_REMATCH[2]##*@}"   # drop userinfo
+    port=""
+    if [[ "$hostport" == \[*\]* ]]; then            # IPv6 literal
+        host="${hostport#\[}"; host="${host%%\]*}"
+        rest="${hostport#*\]}"
+        [[ "$rest" == :* ]] && port="${rest#:}"
+    elif [[ "$hostport" == *:* ]]; then
+        host="${hostport%%:*}"; port="${hostport##*:}"
+    else
+        host="$hostport"
+    fi
+    [[ -n "$host" ]] || return 1
+    if [[ -z "$port" ]]; then
+        [[ "$scheme" == "http" ]] && port=80 || port=443
+    fi
+    [[ "$port" =~ ^[0-9]+$ ]] || return 1
+    printf '%s:%s\n' "$host" "$port"
+}
+
+# Merges host:port into a comma-separated allowlist, deduplicated.
+merge_allowlist() {
+    local list="${1:-}" entry="$2" e
+    local -a entries=()
+    [[ -n "$entry" ]] || { printf '%s\n' "$list"; return 0; }
+    [[ -n "$list" ]] || { printf '%s\n' "$entry"; return 0; }
+    local IFS=','
+    read -r -a entries <<<"$list" || true
+    for e in "${entries[@]}"; do
+        [[ "${e//[[:space:]]/}" == "$entry" ]] && { printf '%s\n' "$list"; return 0; }
+    done
+    printf '%s,%s\n' "$list" "$entry"
+}
+
+# ARTEX refuses model requests to private/loopback endpoints unless the exact
+# host:port is listed in ARTEX_LLM_PRIVATE_ENDPOINTS (host.docker.internal:11434
+# for a host Ollama, 172.17.0.1:11434 for the Docker bridge gateway, ...).
+# Derive the configured base URL's host:port and merge it in, so local models
+# work without manual allowlist editing. Public endpoints are never blocked
+# regardless of the allowlist, so merging our own is always safe.
+llm_private_endpoints() {
+    local merged="${ARTEX_LLM_PRIVATE_ENDPOINTS:-}"
+    local base="${ARTEX_LLM_BASE_URL:-}"
+    [[ -n "$base" ]] || { printf '%s\n' "$merged"; return 0; }
+    local hostport
+    hostport="$(url_hostport "$base")" || true
+    [[ -n "$hostport" ]] || { printf '%s\n' "$merged"; return 0; }
+    merge_allowlist "$merged" "$hostport"
+}
+
+# The instance to talk API to: ARTEX_URL passthrough (external instance or
+# override) > the local platform's recorded URL > the default bind address.
+llm_api_url() {
+    local url="${ARTEX_URL:-}"
+    [[ -z "$url" && -s "$url_file" ]] && url="$(head -n1 "$url_file")"
+    printf '%s\n' "${url:-$console_url}"
+}
+
+llm_api_token() {
+    if [[ -n "${ARTEX_TOKEN:-}" ]]; then
+        printf '%s\n' "$ARTEX_TOKEN"
+    elif [[ -s "$operator_token_file" ]]; then
+        head -n1 "$operator_token_file"
+    fi
+    return 0
+}
+
+# GET <base><path> with the Bearer token; prints the JSON body. Returns 1
+# with a warning when the request fails or the instance answers non-2xx.
+llm_api_get() {
+    local base="$1" path="$2" token="$3" raw code body
+    raw="$(curl -s -m 15 -w $'\n%{http_code}' -H "Authorization: Bearer ${token}" "${base}${path}")" \
+        || { warn "GET ${base}${path}: connection failed"; return 1; }
+    code="${raw##*$'\n'}"
+    body="${raw%$'\n'*}"
+    if [[ ! "$code" =~ ^2 ]]; then
+        warn "GET ${path}: HTTP ${code} — ${body}"
+        return 1
+    fi
+    printf '%s\n' "$body"
+}
+
+# POST <base><path> with a JSON body; sets REPLY_CODE/REPLY_BODY. Returns 0
+# on a successful connection even for HTTP errors — the caller inspects the
+# code (ARTEX reports test failures as HTTP 200 with {"ok": false}).
+llm_api_post() {
+    local base="$1" path="$2" token="$3" json="$4" raw
+    raw="$(curl -s -m 120 -w $'\n%{http_code}' \
+        -X POST -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' \
+        -d "$json" "${base}${path}")" || return 1
+    REPLY_CODE="${raw##*$'\n'}"
+    REPLY_BODY="${raw%$'\n'*}"
+    return 0
+}
+
+# Builds the POST /api/llm payload from the env config. Infers the provider
+# from the credentials when ARTEX_LLM_PROVIDER is unset, mirroring the
+# server's env bootstrap; dies when provider or model is missing.
+llm_profile_payload() {
+    local provider="${ARTEX_LLM_PROVIDER:-}"
+    local model="${ARTEX_LLM_MODEL:-}"
+    local api_key="${ARTEX_LLM_API_KEY:-}"
+    local ctx_k="${ARTEX_LLM_CONTEXT_WINDOW_K:-0}"
+    if [[ -z "$provider" ]]; then
+        if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then provider="anthropic"
+        elif [[ -n "${OPENAI_API_KEY:-}" ]]; then provider="openai"
+        fi
+    fi
+    [[ -n "$provider" && -n "$model" ]] \
+        || die "ARTEX_LLM_PROVIDER and ARTEX_LLM_MODEL are required to apply a profile (got '${provider:-}' / '${model:-}')"
+    [[ "$ctx_k" =~ ^[0-9]+$ ]] || die "ARTEX_LLM_CONTEXT_WINDOW_K must be a number of kilobytes (got '${ctx_k}')"
+    [[ -n "$api_key" ]] || api_key="${ANTHROPIC_API_KEY:-${OPENAI_API_KEY:-}}"
+    jq -cn \
+        --arg provider "$provider" \
+        --arg model "$model" \
+        --arg base_url "${ARTEX_LLM_BASE_URL:-}" \
+        --arg proxy "${ARTEX_LLM_PROXY:-}" \
+        --arg api_key "$api_key" \
+        --arg custom_headers "${ARTEX_LLM_CUSTOM_HEADERS:-}" \
+        --argjson context_window_k "$ctx_k" \
+        '{provider: $provider, model: $model, base_url: $base_url, proxy: $proxy, api_key: $api_key, custom_headers: $custom_headers, context_window_k: $context_window_k}'
 }
 
 # --- admin account & operator token -------------------------------------------
@@ -291,9 +461,13 @@ cmd_start() {
     log "starting ARTEX server on ${ARTEX_BIND_ADDR} (log: ${log_file})..."
     : "${ARTEX_SANDBOX:=off}"
     : "${ARTEX_ALLOW_UNISOLATED:=1}"
-    local llm_env=()
-    [[ -n "${ANTHROPIC_API_KEY:-}" ]] && llm_env+=("ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}")
-    [[ -n "${OPENAI_API_KEY:-}" ]] && llm_env+=("OPENAI_API_KEY=${OPENAI_API_KEY}")
+    local llm_env=() var
+    for var in "${llm_env_names[@]}"; do
+        [[ -n "${!var:-}" ]] && llm_env+=("${var}=${!var}")
+    done
+    local allowlist
+    allowlist="$(llm_private_endpoints)"
+    [[ -n "$allowlist" ]] && llm_env+=("ARTEX_LLM_PRIVATE_ENDPOINTS=${allowlist}")
 
     nohup env \
         ARTEX_PG_HOST=127.0.0.1 \
@@ -318,7 +492,7 @@ cmd_start() {
             ensure_admin
             log "ARTEX is up."
             report_urls
-            log "next: add an LLM provider (System -> LLM) before creating tasks; console login: artex credentials."
+            log "next: add an LLM provider (System -> LLM in the console, the ARTEX_LLM_* env vars, or: artex llm apply); console login: artex credentials."
             return 0
         fi
         if ! kill -0 "$server_pid" 2>/dev/null; then
@@ -423,6 +597,131 @@ cmd_url() {
     fi
 }
 
+cmd_llm_status() {
+    log "env config:"
+    local var
+    for var in ARTEX_LLM_PROVIDER ARTEX_LLM_MODEL ARTEX_LLM_BASE_URL \
+               ARTEX_LLM_PROXY ARTEX_LLM_CONTEXT_WINDOW_K ARTEX_LLM_STREAM; do
+        log "  ${var}=${!var:-<unset>}"
+    done
+    local creds=()
+    [[ -n "${ARTEX_LLM_API_KEY:-}" ]] && creds+=("ARTEX_LLM_API_KEY")
+    [[ -n "${ANTHROPIC_API_KEY:-}" ]] && creds+=("ANTHROPIC_API_KEY")
+    [[ -n "${OPENAI_API_KEY:-}" ]] && creds+=("OPENAI_API_KEY")
+    log "  credentials:     ${creds[*]:-<none>} (values never shown)"
+    local allowlist
+    allowlist="$(llm_private_endpoints)"
+    log "  allowlist:       ARTEX_LLM_PRIVATE_ENDPOINTS=${allowlist:-<empty>}"
+
+    if [[ -f "$log_file" ]]; then
+        local engine
+        engine="$(grep -F '[engine] LLM' "$log_file" | tail -n1)" || true
+        [[ -n "$engine" ]] && log "engine:          ${engine}"
+    fi
+
+    local base token profiles count
+    base="$(llm_api_url)"
+    token="$(llm_api_token)"
+    if [[ -z "$token" ]]; then
+        log "profiles:        <no operator token — run 'artex start', or forward ARTEX_TOKEN>"
+        return 0
+    fi
+    if ! profiles="$(llm_api_get "$base" /api/llm/profiles "$token")"; then
+        return 0
+    fi
+    count="$(jq -r '.profiles | length' <<<"$profiles" 2>/dev/null || echo '?')"
+    log "profiles:        ${count} saved at ${base}"
+    jq -r '.profiles[] | "  \(.name)\(if .is_default then " (default)" else "" end): \(.format)/\(.model)  base=\(.base_url // "(default)")  ctx=\(.context_window_k)K"' \
+        <<<"$profiles" 2>/dev/null || true
+}
+
+cmd_llm_apply() {
+    local force="false"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --force) force="true"; shift ;;
+            -h|--help) usage; return 0 ;;
+            *) die "unknown llm apply option: $1" ;;
+        esac
+    done
+    if ! llm_configured; then
+        log "no ARTEX_LLM_* configuration in the environment; nothing to apply."
+        return 0
+    fi
+    local payload
+    payload="$(llm_profile_payload)"
+
+    local base token
+    base="$(llm_api_url)"
+    token="$(llm_api_token)"
+    [[ -n "$token" ]] || die "no operator token for ${base}; run 'artex start' (auto-setup) or forward ARTEX_TOKEN."
+
+    # Auto mode never clobbers console edits: skip when any profile exists.
+    if [[ "$force" != "true" ]]; then
+        local existing n
+        if existing="$(llm_api_get "$base" /api/llm/profiles "$token")"; then
+            n="$(jq -r '.profiles | length' <<<"$existing" 2>/dev/null || echo 1)"
+            if [[ "$n" != "0" ]]; then
+                log "${n} LLM profile(s) already saved; leaving them alone (console edits win). Re-apply the env config with: artex llm apply --force"
+                return 0
+            fi
+        else
+            die "could not list profiles at ${base} (instance running? token valid?). Apply without the check: artex llm apply --force"
+        fi
+    fi
+
+    log "applying env LLM config to ${base} (default profile)..."
+    llm_api_post "$base" /api/llm "$token" "$payload" || die "could not reach ${base}/api/llm."
+    if [[ "$REPLY_CODE" =~ ^2 ]]; then
+        log "LLM profile applied: $(jq -r '[(.provider // .format // "?"), (.model // "?")] | join(" / ")' <<<"$REPLY_BODY" 2>/dev/null || echo "ok (HTTP ${REPLY_CODE})")"
+    else
+        die "POST /api/llm failed (HTTP ${REPLY_CODE}): ${REPLY_BODY}"
+    fi
+}
+
+cmd_llm_test() {
+    local base token
+    base="$(llm_api_url)"
+    token="$(llm_api_token)"
+    [[ -n "$token" ]] || die "no operator token for ${base}; run 'artex start' (auto-setup) or forward ARTEX_TOKEN."
+
+    # Test what is actually saved (the source of truth after an apply,
+    # including console edits); fall back to the env config when no profile
+    # exists yet. profile_id makes the server test the stored route and key.
+    local payload pid profiles
+    pid=""
+    if profiles="$(llm_api_get "$base" /api/llm/profiles "$token")"; then
+        pid="$(jq -r '([.profiles[] | select(.is_default)][0].id) // .profiles[0].id // empty' <<<"$profiles" 2>/dev/null || true)"
+    fi
+    if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]]; then
+        payload="$(jq -cn --argjson id "$pid" '{profile_id: $id}')"
+    elif llm_configured; then
+        payload="$(llm_profile_payload)"
+    else
+        die "no saved LLM profile and no ARTEX_LLM_* config to test."
+    fi
+
+    log "sending a real completion request to ${base} ..."
+    llm_api_post "$base" /api/llm/test "$token" "$payload" || die "could not reach ${base}/api/llm/test."
+    if [[ "$REPLY_CODE" =~ ^2 ]] && jq -e '.ok == true' <<<"$REPLY_BODY" >/dev/null 2>&1; then
+        log "LLM test passed: ${REPLY_BODY}"
+    else
+        die "LLM test failed (HTTP ${REPLY_CODE}): ${REPLY_BODY}"
+    fi
+}
+
+cmd_llm() {
+    local sub="${1:-status}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        status) cmd_llm_status "$@" ;;
+        apply)  cmd_llm_apply "$@" ;;
+        test)   cmd_llm_test "$@" ;;
+        -h|--help|help) usage ;;
+        *) usage >&2; die "unknown llm subcommand: $sub" ;;
+    esac
+}
+
 cmd="${1:-status}"
 [[ $# -gt 0 ]] && shift
 case "$cmd" in
@@ -434,6 +733,7 @@ case "$cmd" in
     token)   cmd_token ;;
     credentials) cmd_credentials ;;
     url)     cmd_url ;;
+    llm)     cmd_llm "$@" ;;
     -h|--help|help) usage ;;
     *) usage >&2; die "unknown command: $cmd" ;;
 esac
