@@ -6,13 +6,16 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
 
+use crate::browser::DirBrowser;
 use crate::docker::{self, Container};
 use crate::images::{self, DevboxImage};
 use crate::prune::{self, Phase, PruneView};
 use crate::ui;
-use crate::workspace::{self, WorkspaceList};
 
 /// Outcome of a background task, reported to the UI.
 pub enum Outcome {
@@ -37,11 +40,13 @@ pub enum Outcome {
 /// Which pane the cursor is in (tab / shift-tab cycles).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
-    /// Top: workspaces, the up-console, and the image picker.
+    /// Top pane, line 1: implicit CWD target.
     Workspaces,
-    /// Middle: available devbox images (informational).
+    /// Top pane, line 2+: always-loaded ranger Miller-column browser.
+    Browse,
+    /// Middle pane: available devbox images (informational).
     Images,
-    /// Bottom: all devbox containers (like `devbox ls`).
+    /// Bottom pane: all devbox containers (like `devbox ls`).
     Devboxes,
 }
 
@@ -122,13 +127,13 @@ pub struct OutputMsg {
     pub ok: bool,
 }
 
-/// States of the top (workspaces) pane.
+/// States of the top pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopPhase {
-    /// Browsing the merged workspace list.
-    Browse,
-    /// Typing a fuzzy filter (opened with `/`).
-    Filter,
+    /// Default view: line 1 (CWD) + always-loaded ranger browser below it.
+    Normal,
+    /// Typing a fuzzy filter inside the ranger directory browser (`/`).
+    DirFilter,
     /// Image picker popup for starting `up`.
     ImagePick,
     /// The up-console: captured `devbox up` output.
@@ -266,8 +271,11 @@ fn shell_target(c: &Container) -> String {
 
 pub struct App {
     pub focus: Pane,
-    pub top: WorkspaceList,
+    /// Current working directory (implicit `up` target on line 1).
+    pub cwd: String,
     pub top_phase: TopPhase,
+    /// Ranger-style Miller-column directory browser (always loaded in the top pane).
+    pub browser: DirBrowser,
     /// Some while an `up` is streaming (or its console is open).
     pub console: Option<UpConsole>,
     /// Process group id of the running `up` (setsid'd), for kill-on-quit.
@@ -276,6 +284,10 @@ pub struct App {
     /// Middle pane: available devbox images.
     pub images: Vec<DevboxImage>,
     pub image_cursor: usize,
+    pub image_scroll: usize,
+    /// Bounding rects of the clickable panes:
+    /// `[Workspaces, Browse, Images, Devboxes]`, updated on every draw.
+    pub pane_rects: [Rect; 4],
     /// Bottom pane: all devbox containers.
     pub containers: Vec<Container>,
     pub selected: Option<usize>,
@@ -298,9 +310,14 @@ pub struct App {
     /// Set by key handling, consumed by the event loop where the terminal
     /// is available for suspending it around the child process.
     pending_exec: Option<ExecSpec>,
-    /// Set by the `o` key (fzf path picker); consumed by the event loop,
-    /// which suspends the terminal around it.
-    pending_path_pick: bool,
+    /// Set by the first `g` of a ranger-style prefix (`gg`, `gh`, `gr`, `gc`);
+    /// the next key completes or cancels it.
+    pending_g: bool,
+    /// Set by the first `z` of a ranger-style toggle (`zh` for hidden files).
+    pending_z: bool,
+    /// Ranger-style numeric prefix (`10j`, `2J`, `30%`, `5gg`): digits
+    /// accumulate here and the next key consumes it.
+    pub quant: String,
     tx: mpsc::Sender<Outcome>,
     rx: mpsc::Receiver<Outcome>,
 }
@@ -310,15 +327,21 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let cli_path =
             std::env::var("DEVBOX_CLI").unwrap_or_else(|_| "devbox".to_string());
+        let start_dir =
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let cwd = start_dir.to_string_lossy().into_owned();
         Self {
             focus: Pane::Workspaces,
-            top: WorkspaceList::new(),
-            top_phase: TopPhase::Browse,
+            cwd,
+            top_phase: TopPhase::Normal,
+            browser: DirBrowser::open(start_dir),
             console: None,
             up_pid: None,
             image_pick: None,
             images: Vec::new(),
             image_cursor: 0,
+            image_scroll: 0,
+            pane_rects: [Rect::default(); 4],
             containers: Vec::new(),
             selected: None,
             bottom: BottomView::new(),
@@ -331,7 +354,9 @@ impl App {
             prune: None,
             cli_path,
             pending_exec: None,
-            pending_path_pick: false,
+            pending_g: false,
+            pending_z: false,
+            quant: String::new(),
             tx,
             rx,
         }
@@ -359,19 +384,6 @@ impl App {
         } else {
             let idx = self.selected.unwrap_or(0).min(len - 1);
             self.selected = Some(idx);
-        }
-        let focus = self.top.current().map(|w| w.path.clone());
-        self.top.items = workspace::build(&self.containers);
-        if !self.top.filter.is_empty() {
-            self.top.recompute_filtered();
-        }
-        if let Some(path) = focus {
-            self.top.focus_path(&path);
-        }
-        // Defensive: keep the cursor inside the (possibly shrunken) list.
-        let vis_len = self.top.visible().len();
-        if self.top.cursor >= vis_len {
-            self.top.cursor = vis_len.saturating_sub(1);
         }
         // Middle pane: best effort; a stale list beats an empty one when
         // docker hiccups (the container-list error above already surfaces).
@@ -572,7 +584,7 @@ impl App {
     // --- top pane (workspaces + up-console) ---------------------------------
 
     fn cycle_focus(&mut self, dir: i32) {
-        let panes = [Pane::Workspaces, Pane::Images, Pane::Devboxes];
+        let panes = [Pane::Workspaces, Pane::Browse, Pane::Images, Pane::Devboxes];
         let idx = panes
             .iter()
             .position(|p| *p == self.focus)
@@ -581,12 +593,9 @@ impl App {
         self.focus = panes[next];
     }
 
-    /// Open the image picker for the highlighted workspace (the `up` flow).
-    fn begin_up(&mut self) {
-        let Some(ws) = self.top.current() else {
-            return;
-        };
-        let path = ws.path.clone();
+    /// Open the image picker for the implicit CWD target (line 1).
+    fn begin_up_cwd(&mut self) {
+        let path = self.cwd.clone();
         self.open_image_pick(path);
     }
 
@@ -643,7 +652,7 @@ impl App {
             KeyCode::Enter => self.confirm_image_pick(),
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.image_pick = None;
-                self.top_phase = TopPhase::Browse;
+                self.top_phase = TopPhase::Normal;
             }
             _ => {}
         }
@@ -686,7 +695,7 @@ impl App {
             Err(err) => {
                 self.error = Some(format!("failed to start devbox up: {err}"));
                 self.error_kind = ErrorKind::Action;
-                self.top_phase = TopPhase::Browse;
+                self.top_phase = TopPhase::Normal;
                 return;
             }
         };
@@ -773,23 +782,6 @@ impl App {
         }
     }
 
-    fn on_filter_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        match code {
-            // Ctrl-combos are navigation/quit, not filter characters.
-            KeyCode::Char(_) if modifiers.contains(KeyModifiers::CONTROL) => {}
-            KeyCode::Char(c) => self.top.push_filter_char(c),
-            KeyCode::Backspace => self.top.pop_filter_char(),
-            KeyCode::Esc => {
-                self.top.clear_filter();
-                self.top_phase = TopPhase::Browse;
-            }
-            KeyCode::Down => self.top.move_down(),
-            KeyCode::Up => self.top.move_up(),
-            KeyCode::Enter => self.begin_up(),
-            _ => {}
-        }
-    }
-
     fn on_console_key(&mut self, code: KeyCode) {
         let Some(console) = &self.console else {
             return;
@@ -809,7 +801,7 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char('q') | KeyCode::Esc => {
                 self.console = None;
-                self.top_phase = TopPhase::Browse;
+                self.top_phase = TopPhase::Normal;
                 self.refresh();
             }
             _ => {}
@@ -818,17 +810,161 @@ impl App {
 
     fn on_workspaces_key(&mut self, code: KeyCode) {
         match code {
-            KeyCode::Char('j') | KeyCode::Down => self.top.move_down(),
-            KeyCode::Char('k') | KeyCode::Up => self.top.move_up(),
-            KeyCode::Char('/') => {
-                self.top.enter_filter();
-                self.top_phase = TopPhase::Filter;
+            // Start `up` for the implicit CWD target (line 1).
+            KeyCode::Enter | KeyCode::Char('u') | KeyCode::Char('l') | KeyCode::Right => {
+                self.begin_up_cwd();
             }
-            KeyCode::Enter | KeyCode::Char('u') => self.begin_up(),
-            // Pick any directory under $HOME with fzf, then up from it.
-            KeyCode::Char('o') => self.pending_path_pick = true,
+            // Move down into the always-loaded ranger browser below line 1.
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('o') => {
+                self.focus = Pane::Browse;
+            }
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             _ => {}
+        }
+    }
+
+    fn on_dir_browse_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        if let KeyCode::Char(c) = code {
+            if c.is_ascii_digit() && !ctrl {
+                if self.quant.len() < 5 {
+                    self.quant.push(c);
+                }
+                return;
+            }
+        }
+        if self.pending_z {
+            self.pending_z = false;
+            self.quant.clear();
+            if code == KeyCode::Char('h') {
+                self.browser.toggle_hidden();
+            }
+            return;
+        }
+        if self.pending_g {
+            self.pending_g = false;
+            let n = self.quant.parse::<usize>().unwrap_or(1).max(1);
+            self.quant.clear();
+            match code {
+                KeyCode::Char('g') => self.browser.move_to_index(n - 1),
+                KeyCode::Char('h') => {
+                    if let Ok(home) = std::env::var("HOME") {
+                        self.browser.jump_to(std::path::PathBuf::from(home));
+                    }
+                }
+                KeyCode::Char('r') => self.browser.jump_to(std::path::PathBuf::from("/")),
+                KeyCode::Char('c') => {
+                    let initial = self.browser.initial_cwd.clone();
+                    self.browser.jump_to(initial);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let quant_n = self.quant.parse::<usize>().ok();
+        let n = quant_n.unwrap_or(1).max(1);
+        let mut keep_quant = false;
+        let mut pick_path: Option<String> = None;
+
+        match code {
+            // Vertical motion (ranger-style, clamped).
+            KeyCode::Char('j') | KeyCode::Down => self.browser.move_by(n as isize),
+            KeyCode::Char('k') | KeyCode::Up => self.browser.move_by(-(n as isize)),
+            KeyCode::Char('g') => {
+                self.pending_g = true;
+                keep_quant = true;
+            }
+            KeyCode::Char('z') => {
+                self.pending_z = true;
+            }
+            KeyCode::Char('G') | KeyCode::End => self.browser.move_to_bottom(),
+            KeyCode::Home => self.browser.move_to_top(),
+            KeyCode::PageDown => self.browser.move_pages(n as isize),
+            KeyCode::PageUp => self.browser.move_pages(-(n as isize)),
+            KeyCode::Char('J') => self.browser.move_half_pages(n as isize),
+            KeyCode::Char('d') if ctrl => self.browser.move_half_pages(n as isize),
+            KeyCode::Char('K') => self.browser.move_half_pages(-(n as isize)),
+            KeyCode::Char('u') if ctrl => self.browser.move_half_pages(-(n as isize)),
+            KeyCode::Char('%') => self.browser.move_to_percent(quant_n.unwrap_or(50)),
+
+            // Miller-column traversal: h/Left ascends, l/Right descends.
+            KeyCode::Char('h') | KeyCode::Left => self.browser.go_parent(),
+            KeyCode::Char('l') | KeyCode::Right => self.browser.enter_selected(),
+            KeyCode::Char('H') => self.browser.history_back(),
+            KeyCode::Char('L') => self.browser.history_forward(),
+
+            // Hidden toggle & filter.
+            KeyCode::Char('.') => self.browser.toggle_hidden(),
+            KeyCode::Char('/') => {
+                self.browser.enter_filter();
+                self.top_phase = TopPhase::DirFilter;
+            }
+
+            // Enter selects the highlighted directory for `devbox up`.
+            KeyCode::Enter => {
+                if let Some(target) = self.browser.enter_target() {
+                    pick_path = Some(target.to_string_lossy().into_owned());
+                }
+            }
+            // Space / u selects the currently open directory (middle column).
+            KeyCode::Char(' ') | KeyCode::Char('u') => {
+                pick_path = Some(
+                    self.browser
+                        .current_dir_target()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+
+            KeyCode::Esc => {
+                if !self.browser.filter.is_empty() {
+                    self.browser.clear_filter();
+                } else {
+                    self.focus = Pane::Workspaces;
+                }
+            }
+            KeyCode::Char('q') => self.should_quit = true,
+            _ => {}
+        }
+
+        if !keep_quant {
+            self.quant.clear();
+        }
+        if let Some(path) = pick_path {
+            self.open_image_pick(path);
+        }
+    }
+
+    fn on_dir_filter_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        let mut pick_path: Option<String> = None;
+        match code {
+            KeyCode::Char(_) if modifiers.contains(KeyModifiers::CONTROL) => {}
+            KeyCode::Char(c) => self.browser.push_filter_char(c),
+            KeyCode::Backspace => self.browser.pop_filter_char(),
+            KeyCode::Esc => {
+                self.browser.clear_filter();
+                self.top_phase = TopPhase::Normal;
+            }
+            KeyCode::Down => self.browser.move_down(),
+            KeyCode::Up => self.browser.move_up(),
+            KeyCode::Right => {
+                self.browser.enter_selected();
+                self.top_phase = TopPhase::Normal;
+            }
+            KeyCode::Left => {
+                self.browser.go_parent();
+                self.top_phase = TopPhase::Normal;
+            }
+            KeyCode::Enter => {
+                if let Some(target) = self.browser.enter_target() {
+                    pick_path = Some(target.to_string_lossy().into_owned());
+                }
+            }
+            _ => {}
+        }
+        if let Some(path) = pick_path {
+            self.open_image_pick(path);
         }
     }
 
@@ -991,10 +1127,84 @@ impl App {
         }
     }
 
+    /// Focus whichever section contains `(col, row)`, and select the clicked
+    /// row when clicking inside a list pane.
+    pub fn on_mouse_click(&mut self, col: u16, row: u16) {
+        // Ignore clicks behind modal popups or the full-body prune view.
+        if self.prune.is_some()
+            || self.image_pick.is_some()
+            || self.bottom.phase != BottomPhase::Browse
+        {
+            return;
+        }
+        let pos = Position::new(col, row);
+        // Check Browse (index 1) before Workspaces (index 0) because the browse
+        // sub-box is nested inside the workspaces outer rect.
+        let order = [
+            (1, Pane::Browse),
+            (0, Pane::Workspaces),
+            (2, Pane::Images),
+            (3, Pane::Devboxes),
+        ];
+        let Some((idx, target)) = order
+            .into_iter()
+            .find(|(i, _)| self.pane_rects[*i].contains(pos))
+        else {
+            return;
+        };
+        if self.focus != target {
+            self.focus = target;
+            self.pending_g = false;
+            self.pending_z = false;
+            self.quant.clear();
+            if target != Pane::Browse && self.top_phase == TopPhase::DirFilter {
+                self.top_phase = TopPhase::Normal;
+            }
+        }
+        let rect = self.pane_rects[idx];
+        // Inner row offset (1-cell top border).
+        if row <= rect.y || row >= rect.y + rect.height.saturating_sub(1) {
+            return;
+        }
+        let inner_row = (row - rect.y - 1) as usize;
+        match target {
+            Pane::Workspaces | Pane::Browse => {}
+            Pane::Images => {
+                let target_idx = self.image_scroll + inner_row;
+                if target_idx < self.images.len() {
+                    self.image_cursor = target_idx;
+                }
+            }
+            Pane::Devboxes => {
+                // Row 0 of devboxes is the column header.
+                let abs_row = self.bottom.scroll + inner_row;
+                if abs_row >= 1 {
+                    let target_idx = abs_row - 1;
+                    if target_idx < self.containers.len() {
+                        self.selected = Some(target_idx);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn on_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
             self.should_quit = true;
             return;
+        }
+        // Pending ranger prefixes (`g`, `z`, numeric quantifier) only survive
+        // when this key is routed to the ranger browser.
+        let routes_to_motion = self.prune.is_none()
+            && self.image_pick.is_none()
+            && self.bottom.phase == BottomPhase::Browse
+            && self.focus == Pane::Browse
+            && self.top_phase == TopPhase::Normal
+            && !matches!(code, KeyCode::Tab | KeyCode::BackTab);
+        if !routes_to_motion {
+            self.pending_g = false;
+            self.pending_z = false;
+            self.quant.clear();
         }
         if self.prune.is_some() {
             self.on_prune_key(code);
@@ -1021,7 +1231,7 @@ impl App {
             BottomPhase::Browse => {}
         }
         // Pane switching (not while typing a filter).
-        if self.top_phase != TopPhase::Filter {
+        if self.top_phase != TopPhase::DirFilter {
             match code {
                 KeyCode::Tab => {
                     self.cycle_focus(1);
@@ -1034,22 +1244,23 @@ impl App {
                 _ => {}
             }
         }
-        // Top-pane states take precedence while focused there.
-        if self.focus == Pane::Workspaces {
+        // Top-pane states take precedence while focused in the top pane.
+        if matches!(self.focus, Pane::Workspaces | Pane::Browse) {
             match self.top_phase {
-                TopPhase::Filter => {
-                    self.on_filter_key(code, modifiers);
+                TopPhase::DirFilter => {
+                    self.on_dir_filter_key(code, modifiers);
                     return;
                 }
                 TopPhase::Console => {
                     self.on_console_key(code);
                     return;
                 }
-                TopPhase::Browse | TopPhase::ImagePick => {}
+                TopPhase::Normal | TopPhase::ImagePick => {}
             }
         }
         match self.focus {
             Pane::Workspaces => self.on_workspaces_key(code),
+            Pane::Browse => self.on_dir_browse_key(code, modifiers),
             Pane::Images => self.on_images_key(code),
             Pane::Devboxes => self.on_devboxes_key(code),
         }
@@ -1179,6 +1390,7 @@ impl App {
         crossterm::terminal::disable_raw_mode()?;
         crossterm::execute!(
             std::io::stdout(),
+            crossterm::event::DisableMouseCapture,
             crossterm::terminal::LeaveAlternateScreen,
             crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
             crossterm::cursor::MoveTo(0, 0),
@@ -1230,7 +1442,8 @@ impl App {
         crossterm::terminal::enable_raw_mode()?;
         crossterm::execute!(
             std::io::stdout(),
-            crossterm::terminal::EnterAlternateScreen
+            crossterm::terminal::EnterAlternateScreen,
+            crossterm::event::EnableMouseCapture,
         )?;
         std::io::stdout().flush()?;
         #[cfg(unix)]
@@ -1246,143 +1459,14 @@ impl App {
         Ok(())
     }
 
-    /// Suspend the TUI and run an fzf path picker over `$HOME` (depth 4,
-    /// noise dirs pruned), then open the image picker for the chosen
-    /// directory. fzf owns the terminal while picking: its stdin is the
-    /// find pipe, so it reads keys from /dev/tty and draws its UI there;
-    /// only its stdout - the selected path - is captured. Paths outside
-    /// `$HOME` are the CLI's job (`devbox up <path>`).
-    fn suspend_path_pick(
-        &mut self,
-        terminal: &mut ratatui::DefaultTerminal,
-    ) -> std::io::Result<()> {
-        // Pre-probe fzf before suspending: without it there is no picker,
-        // and the error points at the CLI fallback instead.
-        let fzf_ok = std::process::Command::new("fzf")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !fzf_ok {
-            self.status = None;
-            self.status_set_at = None;
-            self.error = Some(
-                "fzf not found - install it, or use: devbox up <path>".to_string(),
-            );
-            self.error_kind = ErrorKind::Action;
-            return Ok(());
-        }
-
-        // Same SIGINT isolation + terminal suspend as suspend_exec: while
-        // fzf owns the terminal in canonical mode, Ctrl-C signals the whole
-        // foreground process group - including this TUI. fzf resets the
-        // disposition in pre_exec below (and cancels its picker on ^C).
-        #[cfg(unix)]
-        let saved_sigint = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
-
-        crossterm::terminal::disable_raw_mode()?;
-        crossterm::execute!(
-            std::io::stdout(),
-            crossterm::terminal::LeaveAlternateScreen,
-            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
-            crossterm::cursor::MoveTo(0, 0),
-            crossterm::cursor::Show,
-        )?;
-        std::io::stdout().flush()?;
-
-        // Candidate dirs under $HOME, depth 4, noise pruned. find streams
-        // into fzf (the picker UI appears immediately); {q} in the preview
-        // quotes the selected path for the shell.
-        let root = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let script = concat!(
-            r#"find "$DEVBOX_FZF_ROOT" -maxdepth 4 "#,
-            r#"\( -name '.*' -o -name node_modules -o -name target -o -name vendor -o -name __pycache__ \) -prune "#,
-            r#"-o -type d -print | "#,
-            r#"fzf --height=40% --reverse --prompt='devbox path> ' "#,
-            r#"--preview='ls -1 {q} 2>/dev/null | head -50'"#,
-        );
-        let mut cmd = std::process::Command::new("bash");
-        cmd.arg("-c").arg(script);
-        cmd.env("DEVBOX_FZF_ROOT", root);
-        cmd.stdin(std::process::Stdio::inherit());
-        cmd.stderr(std::process::Stdio::inherit());
-        cmd.stdout(std::process::Stdio::piped());
-        // SAFETY: the closure only calls async-signal-safe functions
-        // (signal, sigemptyset, sigaddset, sigprocmask), as required when
-        // running after fork() in a multi-threaded process.
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
-                let mut set: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                libc::sigaddset(&mut set, libc::SIGINT);
-                libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-                Ok(())
-            });
-        }
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                // Restore the terminal before reporting the failure.
-                crossterm::terminal::enable_raw_mode()?;
-                crossterm::execute!(
-                    std::io::stdout(),
-                    crossterm::terminal::EnterAlternateScreen
-                )?;
-                std::io::stdout().flush()?;
-                #[cfg(unix)]
-                unsafe {
-                    libc::signal(libc::SIGINT, saved_sigint);
-                }
-                self.error = Some(format!("failed to start path picker: {err}"));
-                self.error_kind = ErrorKind::Action;
-                return Ok(());
-            }
-        };
-        let status = child.wait();
-        // The selection: the single line fzf wrote to its stdout.
-        let mut picked = String::new();
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = std::io::Read::read_to_string(&mut stdout, &mut picked);
-        }
-
-        // Always restore the terminal, even if the child failed to run.
-        crossterm::terminal::enable_raw_mode()?;
-        crossterm::execute!(
-            std::io::stdout(),
-            crossterm::terminal::EnterAlternateScreen
-        )?;
-        std::io::stdout().flush()?;
-        #[cfg(unix)]
-        unsafe {
-            libc::signal(libc::SIGINT, saved_sigint);
-        }
-
-        // Reset ratatui's back buffer so the next draw repaints everything.
-        terminal.clear()?;
-
-        // Cancel (esc, empty selection, failed find): stay on Browse.
-        let path = picked.trim();
-        let ok = match &status {
-            Ok(s) => s.success(),
-            Err(_) => false,
-        };
-        if ok && !path.is_empty() {
-            if std::path::Path::new(path).is_dir() {
-                self.open_image_pick(path.to_string());
-            } else {
-                self.error = Some(format!("not a directory: {path}"));
-                self.error_kind = ErrorKind::Action;
-            }
-        }
-        status?;
-        Ok(())
+    pub fn run(&mut self, terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
+        crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+        let res = self.run_loop(terminal);
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
+        res
     }
 
-    pub fn run(&mut self, terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
+    fn run_loop(&mut self, terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
         loop {
             self.expire_status();
             terminal.draw(|frame| ui::render(frame, self))?;
@@ -1391,18 +1475,14 @@ impl App {
                 return Ok(());
             }
             self.drain_outcomes();
-            // Actions that hand the terminal to a child process (shell/logs,
-            // the fzf path picker) were queued by key handling; run them
-            // here, where the terminal is available for suspending.
-            if self.pending_path_pick {
-                self.pending_path_pick = false;
-                self.suspend_path_pick(terminal)?;
-            }
+            // Actions that hand the terminal to a child process (shell/logs)
+            // were queued by key handling; run them here, where the terminal
+            // is available for suspending.
             if let Some(spec) = self.pending_exec.take() {
                 self.suspend_exec(terminal, &spec)?;
             }
-            // Poll for keys, but wake early once a status message is about
-            // to expire so the footer reverts to the hint on time.
+            // Poll for keys/mouse, but wake early once a status message is
+            // about to expire so the footer reverts to the hint on time.
             let timeout = match self.status_set_at {
                 Some(at) => STATUS_TTL
                     .saturating_sub(at.elapsed())
@@ -1410,10 +1490,16 @@ impl App {
                 None => Duration::from_secs(2),
             };
             if event::poll(timeout)? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
                         self.on_key(key.code, key.modifiers);
                     }
+                    Event::Mouse(mouse)
+                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
+                    {
+                        self.on_mouse_click(mouse.column, mouse.row);
+                    }
+                    _ => {}
                 }
             } else {
                 // Idle tick (or status-expiry wake): keep the lists fresh.
@@ -1477,5 +1563,55 @@ mod tests {
         assert_eq!(console.lines.len(), 4000);
         // The newest lines survive the cap.
         assert_eq!(console.lines.last().unwrap(), "line 4999");
+    }
+
+    #[test]
+    fn mouse_click_focuses_clicked_pane_and_selects_row() {
+        let mut app = App::new();
+        app.pane_rects = [
+            Rect::new(0, 0, 80, 10),
+            Rect::new(1, 2, 78, 7),
+            Rect::new(0, 10, 80, 5),
+            Rect::new(0, 15, 80, 5),
+        ];
+        app.images = vec![
+            DevboxImage {
+                reference: "devbox-base:latest".into(),
+                is_default: true,
+                local: true,
+                id: "aaa".into(),
+                size: "1GB".into(),
+            },
+            DevboxImage {
+                reference: "devbox-rea:latest".into(),
+                is_default: false,
+                local: false,
+                id: String::new(),
+                size: String::new(),
+            },
+        ];
+        app.containers = vec![Container {
+            id: "123".into(),
+            name: "devbox-demo".into(),
+            state: "running".into(),
+            status: "Up 1m".into(),
+            workspace: "/ws".into(),
+        }];
+
+        // Click second image row (y = 10 border + 1 + 1 = 12).
+        app.on_mouse_click(5, 12);
+        assert_eq!(app.focus, Pane::Images);
+        assert_eq!(app.image_cursor, 1);
+
+        // Click first container row (y = 15 border + 1 header + 1 = 17).
+        app.on_mouse_click(5, 17);
+        assert_eq!(app.focus, Pane::Devboxes);
+        assert_eq!(app.selected, Some(0));
+
+        // Click back in workspaces line 1, then into browse sub-box.
+        app.on_mouse_click(5, 1);
+        assert_eq!(app.focus, Pane::Workspaces);
+        app.on_mouse_click(5, 4);
+        assert_eq!(app.focus, Pane::Browse);
     }
 }

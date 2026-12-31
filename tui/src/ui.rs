@@ -2,17 +2,17 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 
 use crate::app::{
     App, BottomPhase, BottomView, ImagePickView, OutputMsg, Pane, TopPhase, UpConsole,
 };
+use crate::browser::{DirBrowser, Preview};
 use crate::docker::Container;
 use crate::images::DevboxImage;
 use crate::prune::{Category, Item, Phase, Plan, PruneResult, PruneView};
-use crate::workspace::{Source, Workspace, WorkspaceList};
 
 fn state_style(state: &str) -> Style {
     match state {
@@ -72,6 +72,9 @@ fn render_panes(frame: &mut Frame, app: &mut App, body: Rect) {
     ])
     .split(body);
     let (top_area, images_area, devboxes_area) = (panes[0], panes[1], panes[2]);
+    app.pane_rects[0] = top_area;
+    app.pane_rects[2] = images_area;
+    app.pane_rects[3] = devboxes_area;
 
     render_workspaces_pane(frame, app, top_area);
     render_images_pane(frame, app, images_area);
@@ -107,107 +110,334 @@ fn render_panes(frame: &mut Frame, app: &mut App, body: Rect) {
     }
 }
 
-// --- top pane: workspaces ----------------------------------------------------
+// --- top pane: workspaces (line 1 = CWD, line 2+ = browse Miller columns) ----
 
 fn render_workspaces_pane(frame: &mut Frame, app: &mut App, area: Rect) {
-    let focused = app.focus == Pane::Workspaces;
-
-    // The up-console replaces the list while an `up` is open.
+    // The up-console replaces the top pane while an `up` is open.
     if let Some(console) = app.console.as_ref() {
+        app.pane_rects[1] = Rect::default();
+        let focused = matches!(app.focus, Pane::Workspaces | Pane::Browse);
         render_console(frame, console, area, focused);
         return;
     }
 
-    if app.top.visible().is_empty() {
-        let title = if app.top.filter.is_empty() {
-            " workspaces (0) ".to_string()
-        } else {
-            format!(" workspaces - /{} (0) ", app.top.filter)
-        };
-        let message = if !app.top.filter.is_empty() {
-            format!(
-                "No workspaces match '{}'.\n\nPress esc to clear the filter.",
-                app.top.filter
-            )
-        } else {
-            "No workspaces found.".to_string()
-        };
-        let block = pane_block(title, focused);
-        frame.render_widget(Paragraph::new(message).block(block), area);
+    let ws_focused = app.focus == Pane::Workspaces;
+    let browse_focused = app.focus == Pane::Browse;
+    let block = pane_block(" workspaces ".to_string(), ws_focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        app.pane_rects[1] = Rect::default();
         return;
     }
-    render_workspace_list(
-        frame,
-        &mut app.top,
-        area,
-        focused,
-        app.top_phase == TopPhase::Filter,
-    );
+
+    let vchunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    let (line1_area, browse_area) = (vchunks[0], vchunks[1]);
+
+    // Line 1: implicit CWD target + default image.
+    let default_image = app
+        .images
+        .iter()
+        .find(|i| i.is_default)
+        .map(|i| i.reference.as_str())
+        .unwrap_or("devbox-base:latest");
+    let mut line1_spans = vec![
+        Span::styled(format!(" {}", app.cwd), Style::new()),
+        Span::styled(
+            format!("  ({default_image})"),
+            Style::new().fg(Color::Yellow),
+        ),
+    ];
+    if ws_focused {
+        for span in &mut line1_spans {
+            span.style = span.style.add_modifier(Modifier::REVERSED);
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(line1_spans)), line1_area);
+
+    // Line 2+: always-loaded ranger Miller-column directory browser.
+    app.pane_rects[1] = browse_area;
+    if browse_area.height > 0 {
+        render_dir_browser(
+            frame,
+            &mut app.browser,
+            browse_area,
+            browse_focused,
+            app.top_phase == TopPhase::DirFilter,
+        );
+    }
 }
 
-fn render_workspace_list(
+/// Ranger-style 3-column Miller directory browser rendered inside the top pane
+/// below line 1: Left = parent dirs (1), Middle = current dirs (3), Right =
+/// preview of highlighted dir including files (4).
+fn render_dir_browser(
     frame: &mut Frame,
-    lv: &mut WorkspaceList,
+    browser: &mut DirBrowser,
     area: Rect,
     focused: bool,
     filtering: bool,
 ) {
-    let title = if lv.filter.is_empty() {
-        format!(" workspaces ({}) ", lv.items.len())
-    } else {
-        format!(" workspaces - /{} ({}) ", lv.filter, lv.visible().len())
-    };
+    let cwd_str = browser.cwd.to_string_lossy();
+    let mut title = " browse ".to_string();
+    if browser.show_hidden {
+        title.push_str("[hidden] ");
+    }
+    if !browser.filter.is_empty() && !filtering {
+        title.push_str(&format!("/{} ", browser.filter));
+    }
     let block = pane_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut rows: Vec<Line> = Vec::new();
-    // Filter prompt line while typing a filter.
-    if filtering {
-        rows.push(Line::from(vec![
-            Span::styled(format!(" /{}", lv.filter), Style::new().fg(Color::Cyan)),
-            Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)),
-        ]));
-    }
-    let mut cursor_row = None;
-    for (idx, ws) in lv.visible().iter().enumerate() {
-        if idx == lv.cursor {
-            cursor_row = Some(rows.len());
-        }
-        rows.push(workspace_line(ws, idx == lv.cursor));
+    if inner.height == 0 || inner.width == 0 {
+        return;
     }
 
-    // Keep the cursor row inside the visible window.
-    let visible = inner.height as usize;
-    lv.scroll = lv.scroll.min(rows.len().saturating_sub(1));
-    if visible > 0 {
-        if let Some(cr) = cursor_row {
-            if cr < lv.scroll {
-                lv.scroll = cr;
-            } else if cr >= lv.scroll + visible {
-                lv.scroll = cr + 1 - visible;
+    // Top 1-line header bar (breadcrumb or filter prompt), rest = 3 Miller columns.
+    let vchunks = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(inner);
+    let (header_area, cols_area) = (vchunks[0], vchunks[1]);
+
+    // Header bar.
+    let header_line = if filtering {
+        Line::from(vec![
+            Span::styled(
+                format!(" /{}", browser.filter),
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)),
+        ])
+    } else {
+        let mut spans = vec![Span::styled(
+            format!(" {}", cwd_str),
+            Style::new().fg(Color::DarkGray),
+        )];
+        if let Some(entry) = browser.current() {
+            if !cwd_str.ends_with('/') {
+                spans.push(Span::styled("/", Style::new().fg(Color::DarkGray)));
+            }
+            spans.push(Span::styled(
+                entry.name.clone(),
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ));
+            if browser.preview_has_devcontainer {
+                spans.push(Span::styled(
+                    "  [devcontainer]",
+                    Style::new().fg(Color::Green),
+                ));
             }
         }
-    }
-    let window: Vec<Line> = rows.into_iter().skip(lv.scroll).take(visible).collect();
-    frame.render_widget(Paragraph::new(window), inner);
+        Line::from(spans)
+    };
+    frame.render_widget(Paragraph::new(header_line), header_area);
+
+    // Three Miller columns in ranger's 1:3:4 ratio.
+    let cols = Layout::horizontal([
+        Constraint::Ratio(1, 8),
+        Constraint::Ratio(3, 8),
+        Constraint::Ratio(4, 8),
+    ])
+    .split(cols_area);
+    let (left_area, mid_area, right_area) = (cols[0], cols[1], cols[2]);
+    let sep_style = Style::new().fg(Color::DarkGray);
+
+    // --- Left column: parent directories ---
+    let left_block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(sep_style);
+    let left_inner = left_block.inner(left_area);
+    frame.render_widget(left_block, left_area);
+    render_parent_column(frame, browser, left_inner);
+
+    // --- Middle column: current directories (active) ---
+    let mid_block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(sep_style);
+    let mid_inner = mid_block.inner(mid_area);
+    frame.render_widget(mid_block, mid_area);
+    render_current_column(frame, browser, mid_inner, focused);
+
+    // --- Right column: preview of highlighted directory (dirs + files) ---
+    render_preview_column(frame, browser, right_area);
 }
 
-fn workspace_line(ws: &Workspace, cursor: bool) -> Line<'static> {
-    // Path only: container state is owned by the devboxes (bottom) pane.
-    let mut spans = vec![Span::styled(format!(" {}", ws.path), Style::new())];
-    if ws.source == Source::Cwd {
-        spans.push(Span::styled(
-            "  (current)",
-            Style::new().fg(Color::Yellow),
-        ));
+fn render_parent_column(frame: &mut Frame, browser: &DirBrowser, area: Rect) {
+    let height = area.height as usize;
+    let width = area.width as usize;
+    if height == 0 || width == 0 {
+        return;
     }
-    if cursor {
-        for span in &mut spans {
-            span.style = span.style.add_modifier(Modifier::REVERSED);
+    if browser.parent_entries.is_empty() {
+        return;
+    }
+    // Center the active parent entry inside the left column when possible.
+    let sel = browser.parent_selected.unwrap_or(0);
+    let scroll = if browser.parent_entries.len() <= height {
+        0
+    } else {
+        sel.saturating_sub(height / 2)
+            .min(browser.parent_entries.len() - height)
+    };
+    let rows: Vec<Line> = browser
+        .parent_entries
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(height)
+        .map(|(idx, entry)| {
+            let label = format!(" {}/", entry.name);
+            let text = trunc(&label, width);
+            let style = if Some(idx) == browser.parent_selected {
+                Style::new()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::REVERSED)
+            } else {
+                Style::new().fg(Color::DarkGray)
+            };
+            Line::from(Span::styled(text, style))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), area);
+}
+
+fn render_current_column(
+    frame: &mut Frame,
+    browser: &mut DirBrowser,
+    area: Rect,
+    focused: bool,
+) {
+    let height = area.height as usize;
+    let width = area.width as usize;
+    browser.page = height;
+    if height == 0 || width == 0 {
+        return;
+    }
+
+    if let Some(err) = &browser.read_error {
+        let msg = trunc(&format!(" ({err})"), width);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                msg,
+                Style::new().fg(Color::Red),
+            ))),
+            area,
+        );
+        return;
+    }
+
+    let vis_len = browser.visible().len();
+    if vis_len == 0 {
+        let msg = if !browser.filter.is_empty() {
+            " (no matching directories)"
+        } else {
+            " (no subdirs — enter selects cwd)"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                trunc(msg, width),
+                Style::new().fg(Color::DarkGray),
+            ))),
+            area,
+        );
+        return;
+    }
+
+    // Keep cursor inside the scroll window.
+    browser.scroll = browser.scroll.min(vis_len.saturating_sub(1));
+    if browser.cursor < browser.scroll {
+        browser.scroll = browser.cursor;
+    } else if browser.cursor >= browser.scroll + height {
+        browser.scroll = browser.cursor + 1 - height;
+    }
+
+    let scroll = browser.scroll;
+    let cursor = browser.cursor;
+    let rows: Vec<Line> = browser
+        .visible()
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(height)
+        .map(|(idx, entry)| {
+            let suffix = if entry.is_symlink { "@/" } else { "/" };
+            let label = format!(" {}{}", entry.name, suffix);
+            let padded = format!("{:<width$}", trunc(&label, width), width = width);
+            let mut style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+            if idx == cursor {
+                style = style.add_modifier(Modifier::REVERSED);
+                if !focused {
+                    style = Style::new()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::REVERSED);
+                }
+            }
+            Line::from(Span::styled(padded, style))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), area);
+}
+
+fn render_preview_column(frame: &mut Frame, browser: &DirBrowser, area: Rect) {
+    let height = area.height as usize;
+    let width = area.width as usize;
+    if height == 0 || width == 0 {
+        return;
+    }
+    let dim = Style::new().fg(Color::DarkGray);
+    match &browser.preview {
+        Preview::None => {}
+        Preview::Empty => {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(trunc(" (empty)", width), dim))),
+                area,
+            );
+        }
+        Preview::Error(err) => {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    trunc(&format!(" ({err})"), width),
+                    Style::new().fg(Color::Red),
+                ))),
+                area,
+            );
+        }
+        Preview::Entries { items, truncated } => {
+            let take = if *truncated && items.len() >= height {
+                height.saturating_sub(1)
+            } else {
+                height
+            };
+            let mut rows: Vec<Line> = items
+                .iter()
+                .take(take)
+                .map(|entry| {
+                    let suffix = if entry.is_dir {
+                        if entry.is_symlink {
+                            "@/"
+                        } else {
+                            "/"
+                        }
+                    } else if entry.is_symlink {
+                        "@"
+                    } else {
+                        ""
+                    };
+                    let text = trunc(&format!(" {}{}", entry.name, suffix), width);
+                    let style = if entry.is_dir {
+                        Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD)
+                    } else {
+                        dim
+                    };
+                    Line::from(Span::styled(text, style))
+                })
+                .collect();
+            if *truncated && rows.len() < height {
+                rows.push(Line::from(Span::styled(trunc(" …", width), dim)));
+            }
+            frame.render_widget(Paragraph::new(rows), area);
         }
     }
-    Line::from(spans)
 }
 
 /// The up-console: the captured `devbox up` stream, plus the Tailscale info
@@ -305,12 +535,12 @@ fn render_console(frame: &mut Frame, console: &UpConsole, area: Rect, focused: b
 
 fn render_images_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Pane::Images;
-    let title = format!(" devbox images ({}) ", app.images.len());
-    let block = pane_block(title, focused);
+    let block = pane_block(" devbox images ".to_string(), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     if app.images.is_empty() {
+        app.image_scroll = 0;
         let message = "No devbox images found.\n\nBuild one with: devbox build [--template <name>]";
         frame.render_widget(Paragraph::new(message), inner);
         return;
@@ -323,11 +553,12 @@ fn render_images_pane(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // The list is short; keep the cursor in view with a simple window.
     let height = inner.height as usize;
-    let scroll = if app.image_cursor >= height {
+    let scroll = if height > 0 && app.image_cursor >= height {
         app.image_cursor + 1 - height
     } else {
         0
     };
+    app.image_scroll = scroll;
     let window: Vec<Line> = rows.into_iter().skip(scroll).take(height).collect();
     frame.render_widget(Paragraph::new(window), inner);
 }
@@ -366,8 +597,7 @@ fn image_line(img: &DevboxImage, cursor: bool) -> Line<'static> {
 
 fn render_devboxes_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Pane::Devboxes;
-    let title = format!(" devboxes ({}) ", app.containers.len());
-    let block = pane_block(title, focused);
+    let block = pane_block(" devboxes ".to_string(), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -581,20 +811,23 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         " y/enter: remove | n/esc/q: back "
     } else if app.bottom.phase == BottomPhase::Output {
         " enter/q: back "
+    } else if matches!(app.focus, Pane::Workspaces | Pane::Browse)
+        && app.top_phase == TopPhase::Console
+    {
+        if app.console.as_ref().is_some_and(|c| c.running) {
+            " up is running - output streams here | ctrl-c: quit (stops up) "
+        } else {
+            " a: attach (shell) | enter/q: back | tab: panes "
+        }
     } else if app.focus == Pane::Workspaces {
+        " tab: browse | enter/u: up | q: quit "
+    } else if app.focus == Pane::Browse {
         match app.top_phase {
-            TopPhase::Filter => {
-                " type: filter | enter: up | up/down: move | esc: clear filter | ctrl-c: quit "
+            TopPhase::DirFilter => {
+                " type: filter | enter: pick | ←/→: nav | ↑/↓: move | esc: clear "
             }
-            TopPhase::Console => {
-                if app.console.as_ref().is_some_and(|c| c.running) {
-                    " up is running - output streams here | ctrl-c: quit (stops up) "
-                } else {
-                    " a: attach (shell) | enter/q: back | tab: panes "
-                }
-            }
-            TopPhase::Browse | TopPhase::ImagePick => {
-                " tab: panes | j/k: move | enter/u: up | o: path | /: filter | q: quit "
+            _ => {
+                " tab: panes | h/l: parent/enter | j/k/gg/G: move | enter: pick | space: pick cwd | /: filter | .: hidden | esc: back "
             }
         }
     } else if app.focus == Pane::Images {
@@ -616,6 +849,12 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(Span::styled(
             format!(" {msg} "),
             Style::new().fg(Color::Green),
+        ))
+    } else if !app.quant.is_empty() {
+        // Numeric prefix in progress (ranger-style `10j`, `30%`, ...).
+        Line::from(Span::styled(
+            format!(" {} ", app.quant),
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         ))
     } else {
         Line::from(Span::styled(hint, Style::new().fg(Color::DarkGray)))

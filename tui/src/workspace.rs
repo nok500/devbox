@@ -1,4 +1,5 @@
-//! Workspace list for the TUI's top pane.
+//! Workspace list helpers & fuzzy scorer.
+#![allow(dead_code)]
 //!
 //! Merges three sources into one pickable list of workspace paths:
 //!
@@ -26,6 +27,8 @@ use crate::docker::Container;
 pub enum Source {
     /// The directory the TUI was started from (pinned first).
     Cwd,
+    /// Action row (pinned second) that opens the ranger-style directory browser.
+    Browse,
     /// Found via `devbox.workspace` docker labels on containers.
     Labels,
     /// Listed in the recents file written by the bash CLI.
@@ -114,9 +117,10 @@ pub fn build(containers: &[Container]) -> Vec<Workspace> {
     merge(cwd.as_deref(), containers, &read_recents())
 }
 
-/// Pure merge (unit-testable): cwd first, then label workspaces (container
-/// order), then recents; deduplicated by path. Containers only contribute
-/// their workspace paths - state is shown in the devboxes pane.
+/// Pure merge (unit-testable): cwd first, then the browse-directory row,
+/// then label workspaces (container order), then recents; deduplicated by
+/// path. Containers only contribute their workspace paths - state is shown
+/// in the devboxes pane.
 pub fn merge(cwd: Option<&str>, containers: &[Container], recents: &[String]) -> Vec<Workspace> {
     let mut out: Vec<Workspace> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -131,7 +135,13 @@ pub fn merge(cwd: Option<&str>, containers: &[Container], recents: &[String]) ->
         }
     }
 
-    // 2. Label workspaces from containers.
+    // 2. Action row (second line) to open the ranger-style directory browser.
+    out.push(Workspace {
+        path: String::new(),
+        source: Source::Browse,
+    });
+
+    // 3. Label workspaces from containers.
     for c in containers {
         if c.workspace.is_empty() {
             continue;
@@ -158,6 +168,11 @@ pub fn merge(cwd: Option<&str>, containers: &[Container], recents: &[String]) ->
 }
 
 /// The top pane's workspace list: merged items, fuzzy filter, cursor, scroll.
+///
+/// Cursor movement is ranger-style: `j`/`k` step one row and clamp at the
+/// ends (no wrap-around), `gg`/`G` jump to the top/bottom, and
+/// PageUp/PageDown move a full page (see `page`). The rendered list scrolls
+/// to keep the cursor row visible.
 pub struct WorkspaceList {
     /// Merged workspace list (browse order).
     pub items: Vec<Workspace>,
@@ -169,6 +184,9 @@ pub struct WorkspaceList {
     pub cursor: usize,
     /// First visible row of the list (scroll window), adjusted while rendering.
     pub scroll: usize,
+    /// Rows per page (the visible height), set while rendering; drives
+    /// PageUp/PageDown. `0` until the first draw.
+    pub page: usize,
 }
 
 impl WorkspaceList {
@@ -179,6 +197,7 @@ impl WorkspaceList {
             filter: String::new(),
             cursor: 0,
             scroll: 0,
+            page: 0,
         }
     }
 
@@ -196,20 +215,82 @@ impl WorkspaceList {
         self.visible().get(self.cursor)
     }
 
-    pub fn move_down(&mut self) {
+    /// Move the cursor by `delta` rows, clamping at the ends (ranger-style:
+    /// no wrap-around). Negative `delta` moves up.
+    pub fn move_by(&mut self, delta: isize) {
         let len = self.visible().len();
         if len == 0 {
             return;
         }
-        self.cursor = if self.cursor + 1 < len { self.cursor + 1 } else { 0 };
+        let last = len as isize - 1;
+        self.cursor = (self.cursor as isize + delta).clamp(0, last) as usize;
     }
 
+    /// Rows visible per page (the rendered height). Before the first draw the
+    /// page height is unknown, so a "page" is the whole list.
+    pub fn page_step(&self) -> usize {
+        if self.page == 0 {
+            self.visible().len()
+        } else {
+            self.page
+        }
+    }
+
+    /// Half a page (at least one row) — ranger's `J`/`K` and `^D`/`^U`.
+    pub fn half_page_step(&self) -> usize {
+        (self.page_step() / 2).max(1)
+    }
+
+    /// Step one row down (`j` / Down).
+    pub fn move_down(&mut self) {
+        self.move_by(1);
+    }
+
+    /// Step one row up (`k` / Up).
     pub fn move_up(&mut self) {
+        self.move_by(-1);
+    }
+
+    /// Jump to the first row (`gg` / Home).
+    pub fn move_to_top(&mut self) {
+        self.move_to_index(0);
+    }
+
+    /// Jump to the last row (`G` / End).
+    pub fn move_to_bottom(&mut self) {
+        let len = self.visible().len();
+        if len > 0 {
+            self.move_to_index(len - 1);
+        }
+    }
+
+    /// Jump to absolute row `index`, clamped (`Ngg` line jump).
+    pub fn move_to_index(&mut self, index: usize) {
+        let len = self.visible().len();
+        if len > 0 {
+            self.cursor = index.min(len - 1);
+        }
+    }
+
+    /// Move `count` pages (`PageDown`/`PageUp`, scaled by a ranger-style
+    /// numeric prefix: `2PageDown` moves two pages).
+    pub fn move_pages(&mut self, count: isize) {
+        self.move_by(count.saturating_mul(self.page_step() as isize));
+    }
+
+    /// Move `count` half pages (`J`/`K` and Ctrl-D/Ctrl-U, scaled by the
+    /// numeric prefix: `2J` moves two half pages).
+    pub fn move_half_pages(&mut self, count: isize) {
+        self.move_by(count.saturating_mul(self.half_page_step() as isize));
+    }
+
+    /// Move to the row at `percent`% of the list (`%` = 50, `N%` = N).
+    pub fn move_to_percent(&mut self, percent: usize) {
         let len = self.visible().len();
         if len == 0 {
             return;
         }
-        self.cursor = if self.cursor > 0 { self.cursor - 1 } else { len - 1 };
+        self.cursor = ((len * percent.min(100)) / 100).min(len - 1);
     }
 
     /// Re-resolve the cursor onto the workspace at `path` in the visible list.
@@ -329,18 +410,163 @@ mod tests {
         let recents = vec!["/ws/a".to_string(), "/ws/c".to_string()];
         let merged = merge(Some("/cwd"), &containers, &recents);
         let paths: Vec<&str> = merged.iter().map(|w| w.path.as_str()).collect();
-        assert_eq!(paths, vec!["/cwd", "/ws/b", "/ws/a", "/ws/c"]);
+        assert_eq!(paths, vec!["/cwd", "", "/ws/b", "/ws/a", "/ws/c"]);
         assert_eq!(merged[0].source, Source::Cwd);
-        assert_eq!(merged[1].source, Source::Labels);
-        assert_eq!(merged[3].source, Source::Recents);
+        assert_eq!(merged[1].source, Source::Browse);
+        assert_eq!(merged[2].source, Source::Labels);
+        assert_eq!(merged[4].source, Source::Recents);
     }
 
     #[test]
     fn merge_cwd_wins_over_label_and_recent() {
         let containers = vec![container("devbox-a", "running", "/ws/a")];
         let merged = merge(Some("/ws/a"), &containers, &["/ws/a".to_string()]);
-        assert_eq!(merged.len(), 1);
+        assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].source, Source::Cwd);
+        assert_eq!(merged[1].source, Source::Browse);
+    }
+
+    #[test]
+    fn move_clamps_at_ends_without_wrapping() {
+        let mut view = WorkspaceList::new();
+        view.items = vec![
+            ws("/a", Source::Cwd),
+            ws("/b", Source::Labels),
+            ws("/c", Source::Recents),
+        ];
+        // At the top: up stays put (ranger-style, no wrap to the end).
+        view.move_up();
+        assert_eq!(view.cursor, 0);
+        view.move_down();
+        view.move_down();
+        assert_eq!(view.cursor, 2);
+        // At the bottom: down stays put (no wrap to the top).
+        view.move_down();
+        assert_eq!(view.cursor, 2);
+        view.move_up();
+        view.move_up();
+        view.move_up();
+        assert_eq!(view.cursor, 0);
+        // Empty list: nothing moves, no panic.
+        let mut empty = WorkspaceList::new();
+        empty.move_down();
+        empty.move_up();
+        empty.move_to_bottom();
+        assert_eq!(empty.cursor, 0);
+    }
+
+    #[test]
+    fn move_to_top_and_bottom_jumps() {
+        let mut view = WorkspaceList::new();
+        view.items = vec![
+            ws("/a", Source::Cwd),
+            ws("/b", Source::Labels),
+            ws("/c", Source::Recents),
+        ];
+        view.move_to_bottom();
+        assert_eq!(view.cursor, 2);
+        view.move_to_top();
+        assert_eq!(view.cursor, 0);
+    }
+
+    #[test]
+    fn page_moves_use_rendered_height() {
+        let mut view = WorkspaceList::new();
+        view.items = (0..10)
+            .map(|i| ws(&format!("/w{i}"), Source::Recents))
+            .collect();
+        view.page = 3;
+        view.move_pages(1);
+        assert_eq!(view.cursor, 3);
+        view.move_pages(1);
+        assert_eq!(view.cursor, 6);
+        // Clamps at the last row.
+        view.move_pages(1);
+        assert_eq!(view.cursor, 9);
+        view.move_pages(-1);
+        assert_eq!(view.cursor, 6);
+        view.move_pages(-1);
+        assert_eq!(view.cursor, 3);
+        // A quantifier scales the move: two pages up (clamps at the top).
+        view.move_pages(-2);
+        assert_eq!(view.cursor, 0);
+        view.move_pages(-1);
+        assert_eq!(view.cursor, 0);
+    }
+
+    #[test]
+    fn half_page_moves_split_the_rendered_height() {
+        let mut view = WorkspaceList::new();
+        view.items = (0..10)
+            .map(|i| ws(&format!("/w{i}"), Source::Recents))
+            .collect();
+        view.page = 4;
+        assert_eq!(view.half_page_step(), 2);
+        view.move_half_pages(1);
+        assert_eq!(view.cursor, 2);
+        // A quantifier scales it: two half pages.
+        view.move_half_pages(2);
+        assert_eq!(view.cursor, 6);
+        view.move_half_pages(-1);
+        assert_eq!(view.cursor, 4);
+        // Clamps at both ends.
+        view.move_half_pages(-10);
+        assert_eq!(view.cursor, 0);
+        view.move_half_pages(10);
+        assert_eq!(view.cursor, 9);
+        // An odd page height still halves to at least one row.
+        view.page = 1;
+        assert_eq!(view.half_page_step(), 1);
+    }
+
+    #[test]
+    fn move_by_steps_and_clamps() {
+        let mut view = WorkspaceList::new();
+        view.items = (0..10)
+            .map(|i| ws(&format!("/w{i}"), Source::Recents))
+            .collect();
+        // `3j` / `k`: a numeric prefix scales the single-row step.
+        view.move_by(3);
+        assert_eq!(view.cursor, 3);
+        view.move_by(-1);
+        assert_eq!(view.cursor, 2);
+        // Overshooting either end clamps instead of wrapping.
+        view.move_by(100);
+        assert_eq!(view.cursor, 9);
+        view.move_by(-100);
+        assert_eq!(view.cursor, 0);
+    }
+
+    #[test]
+    fn move_to_index_and_percent() {
+        let mut view = WorkspaceList::new();
+        view.items = (0..10)
+            .map(|i| ws(&format!("/w{i}"), Source::Recents))
+            .collect();
+        // `5gg`: the fifth line is index 4.
+        view.move_to_index(4);
+        assert_eq!(view.cursor, 4);
+        // An out-of-range line clamps to the last row.
+        view.move_to_index(99);
+        assert_eq!(view.cursor, 9);
+        // `%` is the middle, `N%` is N percent in.
+        view.move_to_percent(50);
+        assert_eq!(view.cursor, 5);
+        view.move_to_percent(30);
+        assert_eq!(view.cursor, 3);
+        view.move_to_percent(0);
+        assert_eq!(view.cursor, 0);
+        view.move_to_percent(100);
+        assert_eq!(view.cursor, 9);
+        view.move_to_percent(150); // over 100 clamps
+        assert_eq!(view.cursor, 9);
+        // Empty list: nothing moves, no panic.
+        let mut empty = WorkspaceList::new();
+        empty.move_to_index(3);
+        empty.move_to_percent(50);
+        empty.move_pages(1);
+        empty.move_half_pages(1);
+        assert_eq!(empty.cursor, 0);
     }
 
     #[test]

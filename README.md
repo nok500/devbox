@@ -44,11 +44,12 @@ Every container boots with:
 │   └── src/
 │       ├── main.rs                                # Entry point: panic-safe terminal setup
 │       ├── app.rs                                 # App state, pane model, keybindings, up streaming, suspend-exec, background tasks
+│       ├── browser.rs                             # Ranger-style Miller-column directory browser for selecting a workspace path
 │       ├── docker.rs                              # docker CLI data layer (labels, ps, images, start/stop, prune)
 │       ├── images.rs                              # Image list for the images pane + up picker (default, templates, local)
 │       ├── workspace.rs                           # Workspace list: source merge + fuzzy filter
 │       ├── prune.rs                               # Prune flow: collect, plan, execute (mirrors bash devbox prune)
-│       └── ui.rs                                  # ratatui rendering (three panes, up console, popups, prune views, footer)
+│       └── ui.rs                                  # ratatui rendering (three panes, Miller browser, up console, popups, prune views, footer)
 └── bin/
     └── devbox                                     # CLI launcher wrapping @devcontainers/cli
 ```
@@ -216,13 +217,14 @@ devbox prune                              # Interactive menu: remove leftovers
 Running `devbox` with no arguments in an interactive terminal opens a ratatui
 TUI with three stacked panes:
 
-1. **Workspaces (top, 50%)** — start a devbox from any workspace. Rows are
-   paths only (container state lives in the bottom pane). Your current
-   directory is the implicit `up` target (pinned first, marked `(current)`),
-   merged with two other sources and deduplicated by path:
-   - **Labeled workspaces** — containers carrying the `devbox.workspace` label.
-   - **Recents** — `${XDG_STATE_HOME:-~/.local/state}/devbox/recents`, written by
-     `devbox up` (most recent first, capped at 20).
+1. **Workspaces (top, 50%)** — start a devbox from any workspace:
+   - **Line 1** is your current directory as the implicit `up` target, showing
+     the default image (`devbox-base:latest`), focused at startup (`enter`/`u`
+     starts `up`).
+   - **Line 2+ (`browse`)** is an always-loaded **ranger-style Miller-column
+     directory browser**, visible right away and unfocused at first. Press
+     `tab` (or click `browse`, or press `j`/`↓`/`o`) to focus it and navigate
+     to any directory.
 2. **Images (middle, 25%)** — the images `up` can use: the default
    `devbox-base:latest`, every `templates/<name>` repo template, and any other
    local `devbox-*` image (local ones marked with id + size). Informational
@@ -237,7 +239,13 @@ devbox tui                                 # same TUI, explicitly
 ```
 
 Navigation: `tab`/`shift-tab` cycles the focused pane (its border highlights),
-`j`/`k` (or arrows) move within the focused pane, `q`/`esc` quits.
+`j`/`k` (or arrows) move within the focused pane, `q`/`esc` quits. The
+workspaces list moves like ranger: steps clamp at the ends (no wrap-around),
+`gg`/`G` (or Home/End) jump to the top/bottom, `J`/`K` and Ctrl-D/Ctrl-U move
+half a page, `PageUp`/`PageDown` a full page, and `%`/`N%` jump to the
+middle/N% of the list. A numeric prefix scales any move (`10j`, `2J`, `30%`,
+`5gg`), `l`/right-arrow/enter select a path for `up`, and the view scrolls
+to follow the cursor.
 
 **Starting a devbox** (top pane) — `/` fuzzy-filters the workspace list
 (subsequence match, ranked; `esc` clears, focus stays put). `enter`/`u` on a
@@ -249,13 +257,23 @@ suspended — and when it finishes, the Tailscale name/URL/connect summary is
 shown. `a` attaches (`devbox shell`), `enter`/`q` returns to the list.
 `ctrl-c` during a running `up` quits the TUI and stops the startup.
 
-`o` starts a devbox from a **different path**: it suspends the TUI and runs
-an [fzf](https://github.com/junegunn/fzf) picker over the directories under
-`$HOME` (depth 4, with `.*`, `node_modules`, `target`, `vendor`, and
-`__pycache__` pruned; a live `ls` preview). Picking a directory opens the
-image picker for it; `esc`/cancel returns to the list. Requires `fzf` on
-`PATH` — for paths outside `$HOME` (or without fzf), use the CLI directly:
-`devbox up <path>`.
+Selecting **Line 2 (`Browse directory…`)** or pressing **`o`** opens a
+built-in **ranger-style Miller-column directory browser** inside the top pane
+(keeping the Images and Devboxes panes visible below):
+
+- **Three columns (`1:3:4`)**: parent directories on the left, current
+  directories (dirs only) in the middle, and a live preview of the highlighted
+  directory's contents (subdirectories + files) on the right, with a
+  `[devcontainer]` badge when `.devcontainer` is present.
+- **Navigation**: `h`/`←` ascends to parent, `l`/`→` descends into the
+  highlighted directory, `j`/`k`/`gg`/`G`/`J`/`K`/`Ctrl-D`/`Ctrl-U`/`PageUp`/`PageDown`/`%`
+  (with numeric prefixes) move vertically, `H`/`L` step through visit history,
+  `gh`/`gr`/`gc` jump to `$HOME`/`/`/initial CWD, `zh`/`.` toggle hidden
+  directories, and `/` live-filters the current directory.
+- **Selecting a path**: `enter` picks the highlighted directory (or the open
+  directory if it has no subdirectories) and opens the image picker; `space`
+  or `u` picks the currently open directory itself; `esc`/`q` returns to the
+  workspaces list.
 
 **Container actions** (bottom pane) — `enter` opens an action menu for the
 selected container; offered actions depend on its state:
