@@ -2234,6 +2234,19 @@ cmd_tui() {
         die "devbox-tui binary not found. Build it with: cd ${REPO_ROOT}/tui && cargo build --release (or set DEVBOX_TUI_BIN to an existing binary)."
     fi
 
+    # The repo build is a build artifact, so it goes stale after `git pull`.
+    # Rebuild it when it is the resolved binary and cargo is available: an
+    # up-to-date build is near-instant, and a failing build falls back to the
+    # existing binary instead of blocking the TUI.
+    local repo_bin="${REPO_ROOT}/tui/target/release/devbox-tui"
+    if [[ "$bin" == "$repo_bin" ]] && command -v cargo >/dev/null 2>&1; then
+        local build_out
+        if ! build_out="$(cd "${REPO_ROOT}/tui" && cargo build --release --quiet 2>&1)"; then
+            printf 'warning: devbox-tui rebuild failed, using existing binary:\n%s\n' \
+                "$build_out" >&2
+        fi
+    fi
+
     # The TUI execs this CLI for up/shell/logs/stop/rm/status actions.
     export DEVBOX_CLI="$SCRIPT_PATH"
     exec "$bin" "$@"
