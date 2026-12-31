@@ -359,7 +359,8 @@ name = "basalt-a"
 provider = "openai"             # openai | openai-responses | anthropic | ollama | bedrock-gateway
 model = "basalt-8b"
 base_url = "http://192.168.1.10:8081/v1"
-context_window_k = 16
+api_key = "replace-me"          # ARTEX expects a non-empty key for every
+context_window_k = 16           # provider but ollama; local servers ignore it
 default = true                  # activated on boot
 
 [[llm]]
@@ -367,15 +368,19 @@ name = "basalt-b"
 provider = "openai"
 model = "basalt-70b"
 base_url = "http://192.168.1.11:8082/v1"
-context_window_k = 32
-api_key_env = "OPENAI_API_KEY"  # optional; resolved inside the devbox
+api_key = "replace-me"          # or api_key_env = "OPENAI_API_KEY" (resolved
+context_window_k = 32           # inside the devbox); the two are exclusive
 ```
 
 Per `[[llm]]` entry: `name`, `provider`, `model` are required; `base_url`,
 `proxy`, `api_key` *or* `api_key_env`, `context_window_k` (0–1000, 0 = ARTEX
 default), `priority` (failover chain, higher first), `default` (bool) and
-`streaming` (bool, default true) are optional. An invalid config is reported
-by `devbox doctor` and skipped with a warning on `devbox up` — never fatal.
+`streaming` (bool, default true) are optional. ARTEX requires a non-empty
+`api_key` for every provider except `ollama` — local OpenAI-compatible
+servers (llama-server, vLLM, …) never check the Bearer token, so a
+placeholder like `"replace-me"` is enough; a profile left keyless is saved
+but unusable. An invalid config is reported by `devbox doctor` and skipped
+with a warning on `devbox up` — never fatal.
 
 ### Optional: Mounting Extra Host Paths (`.env` / `.env.devbox`)
 
@@ -496,8 +501,12 @@ ARTEX_LLM_CONTEXT_WINDOW_K=8
 The template maps `host.docker.internal` to the Docker host gateway, so a
 service on the host's `localhost:11434` is `host.docker.internal:11434`
 inside the devbox. LAN endpoints (llama-server, vLLM, …) work the same way:
-`ARTEX_LLM_BASE_URL=http://192.168.1.50:8080/v1`. Both the var forwarding
-and the gateway mapping live in the template's devcontainer config —
+`ARTEX_LLM_BASE_URL=http://192.168.1.50:8080/v1` — but ARTEX expects a
+non-empty API key for every provider except `ollama`, even though these
+local servers never check the Bearer token: set a placeholder like
+`ARTEX_LLM_API_KEY=replace-me` (the boot hook saves it with the profile).
+Both the var forwarding and the gateway mapping live in the template's
+devcontainer config —
 `devbox up` picks it up automatically when the project has no
 `.devcontainer/` of its own (a project config always wins; use
 `devbox init <project> --template artex` to copy the artex config into
@@ -540,7 +549,8 @@ name = "basalt-a"
 provider = "openai"
 model = "basalt-8b"
 base_url = "http://192.168.1.10:8081/v1"
-context_window_k = 16
+api_key = "replace-me"          # ARTEX expects a non-empty key for every
+context_window_k = 16           # provider but ollama; local servers ignore it
 default = true
 
 [[llm]]
@@ -548,6 +558,7 @@ name = "basalt-b"
 provider = "openai"
 model = "basalt-70b"
 base_url = "http://192.168.1.11:8082/v1"
+api_key = "replace-me"
 context_window_k = 32
 ```
 
