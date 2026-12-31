@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+#
+# artex — manage the ARTEX penetration-testing platform inside this devbox.
+#
+# ARTEX (https://github.com/BaaRai/ARTEX) is a single Go binary with the
+# Next.js console embedded, plus PostgreSQL as its only external dependency.
+# Inside a devbox it runs in ARTEX's documented development modes:
+#
+#   - ARTEX_SANDBOX=off           agent commands run locally (no Docker-in-Docker)
+#   - ARTEX_ALLOW_UNISOLATED=1    non-root start (the privilege drop to a
+#                                 separate executor uid needs a root server)
+#
+# Both modes are for testing targets you own or are authorized to test —
+# like the artifacts of your own projects in /workspaces.
+#
+# Usage: artex [command]
+#
+#   start            start PostgreSQL + the ARTEX server (idempotent)
+#   stop             stop the ARTEX server (PostgreSQL keeps running)
+#   restart          stop (if running) then start
+#   status           show server, database and console information
+#   logs [-n N] [-f] show the server log (default: last 50 lines)
+#   token            print the recorded one-time /setup token
+#   credentials      show the console login and operator JWT locations
+#   url              print the console URLs
+#
+set -euo pipefail
+
+ARTEX_HOME="${HOME}/.local/share/artex"   # BaseDir: binary, skills, data, keys
+ARTEX_STATE="${HOME}/.local/state/artex"  # pid, log, pg password, setup token, url
+ARTEX_BIN="${ARTEX_HOME}/artex"
+ARTEX_BIND_ADDR="${ARTEX_BIND_ADDR:-0.0.0.0:8787}"
+ARTEX_PROXY_ADDR="${ARTEX_PROXY_ADDR:-127.0.0.1:8788}"
+PG_USER="artex"
+PG_DB="artex"
+# The single ARTEX admin account (fixed username in server/auth.go).
+ADMIN_USER="ARTEX"
+
+log() { printf '[artex] %s\n' "$*"; }
+warn() { printf '[artex] WARNING: %s\n' "$*" >&2; }
+die() { printf '[artex] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() { sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# --- derived values ----------------------------------------------------------
+
+bind_host="${ARTEX_BIND_ADDR%%:*}"
+bind_port="${ARTEX_BIND_ADDR##*:}"
+[[ "$bind_port" =~ ^[0-9]+$ ]] || die "ARTEX_BIND_ADDR must be host:port (got '${ARTEX_BIND_ADDR}')"
+health_host="$bind_host"
+[[ "$bind_host" == "0.0.0.0" || -z "$bind_host" ]] && health_host="127.0.0.1"
+health_url="http://${health_host}:${bind_port}/api/health"
+console_url="http://127.0.0.1:${bind_port}"
+
+pid_file="${ARTEX_STATE}/artex.pid"
+log_file="${ARTEX_STATE}/artex.log"
+url_file="${ARTEX_STATE}/url"
+pg_password_file="${ARTEX_STATE}/pg-password"
+setup_token_file="${ARTEX_STATE}/setup-token"
+admin_password_file="${ARTEX_STATE}/admin-password"
+operator_token_file="${ARTEX_STATE}/operator-token"
+
+# --- PostgreSQL helpers -------------------------------------------------------
+
+# Prints "<version> <cluster> <port>" of the first Debian PG cluster.
+pg_info() {
+    local line
+    line="$(pg_lsclusters -h 2>/dev/null | awk 'NR==1')" || true
+    [[ -n "$line" ]] || die "no PostgreSQL cluster found (postgresql package missing?)"
+    awk '{print $1, $2, $3}' <<<"$line"
+}
+
+pg_port() { local p; read -r _ _ p <<<"$(pg_info)"; printf '%s\n' "${p:-5432}"; }
+
+pg_ready() {
+    pg_isready -q -h 127.0.0.1 -p "$(pg_port)" >/dev/null 2>&1
+}
+
+ensure_pg() {
+    pg_ready && return 0
+    local version cluster
+    read -r version cluster _ <<<"$(pg_info)"
+    log "starting PostgreSQL cluster ${version}/${cluster}..."
+    sudo pg_ctlcluster "$version" "$cluster" start
+    local i
+    for i in $(seq 1 30); do
+        pg_ready && { log "PostgreSQL is up."; return 0; }
+        sleep 1
+    done
+    die "PostgreSQL did not become ready; check: sudo tail -n 50 /var/log/postgresql/postgresql-${version}-${cluster}.log"
+}
+
+# Generates and remembers the PG role password on first use (0600 file).
+pg_password() {
+    if [[ -s "$pg_password_file" ]]; then
+        cat "$pg_password_file"
+        return 0
+    fi
+    mkdir -p "$ARTEX_STATE"
+    chmod 0700 "$ARTEX_STATE"
+    local pw
+    if command -v openssl >/dev/null 2>&1; then
+        pw="$(openssl rand -hex 24)"
+    else
+        pw="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+    fi
+    (umask 077; printf '%s\n' "$pw" >"$pg_password_file")
+    printf '%s\n' "$pw"
+}
+
+# Creates (or re-aligns) the artex role and database. Idempotent; the password
+# always matches the state file so restarts and home resets heal themselves.
+# The password is hex-only, so direct interpolation into the SQL is safe
+# (psql variable substitution does not apply to -c strings or DO blocks).
+ensure_db() {
+    local pw
+    pw="$(pg_password)"
+    local verb="ALTER"
+    sudo -u postgres psql -q -tAc "SELECT 1 FROM pg_roles WHERE rolname = '${PG_USER}'" | grep -qx 1 \
+        || verb="CREATE"
+    printf "%s ROLE ${PG_USER} WITH LOGIN PASSWORD '%s'\n" "${verb}" "${pw}" \
+        | sudo -u postgres psql -q -v ON_ERROR_STOP=1
+    if ! sudo -u postgres psql -q -tAc "SELECT 1 FROM pg_database WHERE datname = '${PG_DB}'" | grep -qx 1; then
+        sudo -u postgres createdb -O "${PG_USER}" "${PG_DB}"
+        log "created database ${PG_DB}."
+    fi
+}
+
+# --- server helpers -----------------------------------------------------------
+
+server_pid() {
+    [[ -f "$pid_file" ]] || return 1
+    local pid
+    pid="$(cat "$pid_file" 2>/dev/null)" || return 1
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && printf '%s\n' "$pid"
+}
+
+health_ok() {
+    curl -sf -m 2 "$health_url" >/dev/null 2>&1
+}
+
+server_ip() {
+    ip -o -4 addr show scope global 2>/dev/null | awk 'NR==1 {split($4, a, "/"); print a[1]}'
+}
+
+report_urls() {
+    log "console (in devbox):    ${console_url}"
+    local ip tsip
+    if ip="$(server_ip)" && [[ -n "$ip" ]]; then
+        log "console (from host):    http://${ip}:${bind_port}"
+    fi
+    if tsip="$(tailscale ip -4 2>/dev/null | head -n1)" && [[ -n "$tsip" ]]; then
+        log "console (tailscale):    http://${tsip}:${bind_port}"
+    fi
+}
+
+capture_setup_token() {
+    local tok
+    tok="$(grep -o 'Setup token for the /setup page: [0-9a-f]*' "$log_file" 2>/dev/null | tail -n1 | awk '{print $NF}')" || true
+    if [[ -n "$tok" ]]; then
+        (umask 077; printf '%s\n' "$tok" >"$setup_token_file")
+        log "one-time /setup token:  ${tok}"
+        log "(claim it at ${console_url}/setup to set the admin password; also in: artex token)"
+    fi
+}
+
+# --- admin account & operator token -------------------------------------------
+
+# Generates and remembers the admin password on first use. ARTEX requires at
+# least 12 characters; 24 hex chars clears that with room to spare.
+admin_password() {
+    if [[ -s "$admin_password_file" ]]; then
+        cat "$admin_password_file"
+        return 0
+    fi
+    local pw
+    if command -v openssl >/dev/null 2>&1; then
+        pw="$(openssl rand -hex 12)"
+    else
+        pw="$(od -An -tx1 -N12 /dev/urandom | tr -d ' \n')"
+    fi
+    mkdir -p "$ARTEX_STATE"
+    (umask 077; printf '%s\n' "$pw" >"$admin_password_file")
+    printf '%s\n' "$pw"
+}
+
+# Stores a fresh operator JWT and refreshes the OpenCode/Pi MCP registration
+# when the token changed, so the bridge never runs with a stale one.
+save_operator_token() {
+    local jwt="$1" old=""
+    [[ -s "$operator_token_file" ]] && old="$(cat "$operator_token_file")"
+    [[ "$jwt" == "$old" ]] && return 0
+    mkdir -p "$ARTEX_STATE"
+    (umask 077; printf '%s\n' "$jwt" >"$operator_token_file")
+    local hook="/etc/devbox/boot.d/20-artex-mcp.sh"
+    if [[ -x "$hook" ]]; then
+        "$hook" >/dev/null 2>&1 \
+            || warn "MCP registration refresh failed; re-run /etc/devbox/boot.d/20-artex-mcp.sh."
+    fi
+}
+
+# Claims the instance on first start and keeps a fresh operator JWT (7-day
+# TTL) on file for the MCP bridge. Never fatal: if anything fails the user
+# can still claim /setup in the console or forward ARTEX_TOKEN from the host.
+ensure_admin() {
+    local status_json
+    if ! status_json="$(curl -sf -m 5 "${console_url}/api/auth/status" 2>/dev/null)"; then
+        warn "could not read /api/auth/status; skipping admin auto-setup."
+        return 0
+    fi
+
+    if grep -q '"initialized":false' <<<"$status_json"; then
+        if [[ "${ARTEX_NO_AUTO_SETUP:-0}" == "1" ]]; then
+            log "instance not initialized; ARTEX_NO_AUTO_SETUP=1 — claim /setup in the console yourself."
+            return 0
+        fi
+        local setup_tok
+        setup_tok="$(cat "$setup_token_file" 2>/dev/null || true)"
+        if [[ -z "$setup_tok" ]]; then
+            warn "instance not initialized and no setup token on file; claim /setup in the console."
+            return 0
+        fi
+        local pw init_resp jwt
+        pw="$(admin_password)"
+        if init_resp="$(curl -sf -m 10 -X POST "${console_url}/api/auth/init" \
+            -H 'Content-Type: application/json' \
+            -d "$(jq -cn --arg pw "$pw" --arg tok "$setup_tok" '{password: $pw, setup_token: $tok}')")"; then
+            jwt="$(jq -r '.token // empty' <<<"$init_resp" 2>/dev/null || true)"
+            if [[ -n "$jwt" ]]; then
+                save_operator_token "$jwt"
+                log "admin account created (username ${ADMIN_USER}); password: ${admin_password_file} — see: artex credentials"
+                return 0
+            fi
+        fi
+        warn "/api/auth/init failed; claim /setup in the console (artex token re-prints the setup token)."
+        return 0
+    fi
+
+    # Initialized: refresh the operator JWT from the admin password on file.
+    local admin_pw login_resp jwt
+    admin_pw="$(cat "$admin_password_file" 2>/dev/null || true)"
+    if [[ -z "$admin_pw" ]]; then
+        if [[ ! -s "$operator_token_file" ]]; then
+            warn "no admin password on file and no operator token: log in via the console, or forward ARTEX_TOKEN to the MCP bridge."
+        fi
+        return 0
+    fi
+    if login_resp="$(curl -sf -m 10 -X POST "${console_url}/api/auth/login" \
+        -H 'Content-Type: application/json' \
+        -d "$(jq -cn --arg u "$ADMIN_USER" --arg pw "$admin_pw" '{username: $u, password: $pw}')")"; then
+        jwt="$(jq -r '.token // empty' <<<"$login_resp" 2>/dev/null || true)"
+        [[ -n "$jwt" ]] && save_operator_token "$jwt"
+    else
+        warn "login with the recorded admin password failed (changed in the console?); update ${admin_password_file} or forward ARTEX_TOKEN."
+    fi
+}
+
+# --- commands ------------------------------------------------------------------
+
+cmd_start() {
+    [[ -x "$ARTEX_BIN" ]] || die "ARTEX binary not found at ${ARTEX_BIN}"
+    if health_ok; then
+        log "ARTEX is already running."
+        report_urls
+        ensure_admin
+        return 0
+    fi
+    local pid
+    if pid="$(server_pid)"; then
+        warn "ARTEX process ${pid} is alive but not healthy; terminating it..."
+        kill "$pid" 2>/dev/null || true
+        local i
+        for i in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+        kill -9 "$pid" 2>/dev/null || true
+        rm -f "$pid_file"
+    fi
+
+    ensure_pg
+    ensure_db
+    mkdir -p "$ARTEX_STATE"
+
+    local pw port
+    pw="$(pg_password)"
+    port="$(pg_port)"
+
+    # Keep the log bounded across many restarts.
+    if [[ -f "$log_file" ]] && (( $(stat -c%s "$log_file") > 52428800 )); then
+        mv -f "$log_file" "${log_file}.1"
+    fi
+
+    log "starting ARTEX server on ${ARTEX_BIND_ADDR} (log: ${log_file})..."
+    : "${ARTEX_SANDBOX:=off}"
+    : "${ARTEX_ALLOW_UNISOLATED:=1}"
+    local llm_env=()
+    [[ -n "${ANTHROPIC_API_KEY:-}" ]] && llm_env+=("ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}")
+    [[ -n "${OPENAI_API_KEY:-}" ]] && llm_env+=("OPENAI_API_KEY=${OPENAI_API_KEY}")
+
+    nohup env \
+        ARTEX_PG_HOST=127.0.0.1 \
+        ARTEX_PG_PORT="$port" \
+        ARTEX_PG_USER="$PG_USER" \
+        ARTEX_PG_PASSWORD="$pw" \
+        ARTEX_PG_DBNAME="$PG_DB" \
+        ARTEX_PG_SSLMODE=disable \
+        ARTEX_SANDBOX="$ARTEX_SANDBOX" \
+        ARTEX_ALLOW_UNISOLATED="$ARTEX_ALLOW_UNISOLATED" \
+        "${llm_env[@]}" \
+        "$ARTEX_BIN" -addr "$ARTEX_BIND_ADDR" -proxy "$ARTEX_PROXY_ADDR" \
+        >>"$log_file" 2>&1 &
+    local server_pid=$!
+    printf '%s\n' "$server_pid" >"$pid_file"
+
+    local i
+    for i in $(seq 1 60); do
+        if health_ok; then
+            printf '%s\n' "$console_url" >"$url_file"
+            capture_setup_token
+            ensure_admin
+            log "ARTEX is up."
+            report_urls
+            log "next: add an LLM provider (System -> LLM) before creating tasks; console login: artex credentials."
+            return 0
+        fi
+        if ! kill -0 "$server_pid" 2>/dev/null; then
+            rm -f "$pid_file"
+            warn "ARTEX exited during startup; last log lines:"
+            tail -n 15 "$log_file" >&2 || true
+            die "startup failed"
+        fi
+        sleep 1
+    done
+    die "ARTEX did not become healthy within 60s; check: artex logs"
+}
+
+cmd_stop() {
+    local pid
+    if ! pid="$(server_pid)"; then
+        log "ARTEX is not running."
+        rm -f "$pid_file"
+        return 0
+    fi
+    log "stopping ARTEX (pid ${pid})..."
+    kill "$pid" 2>/dev/null || true
+    local i
+    for i in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+        sleep 1
+    fi
+    rm -f "$pid_file"
+    log "ARTEX stopped. PostgreSQL is still running (stop it with: sudo pg_ctlcluster $(pg_info | awk '{print $1, $2}') stop)."
+}
+
+cmd_status() {
+    local server_state="stopped" pg_state="stopped"
+    server_pid >/dev/null 2>&1 && server_state="running (pid $(server_pid))"
+    health_ok && server_state="healthy"
+    pg_ready && pg_state="running"
+    log "ARTEX server:  ${server_state}"
+    log "PostgreSQL:    ${pg_state} (cluster $(pg_info 2>/dev/null | awk '{print $1"/"$2}' || echo unknown), db ${PG_DB})"
+    if health_ok; then
+        log "console:       ${console_url}"
+        report_urls
+    fi
+    log "mode:          ARTEX_SANDBOX=${ARTEX_SANDBOX:-off}, isolation degraded (devbox development mode)"
+    log "credentials:   artex credentials (console login + operator JWT for the MCP bridge)"
+    log "paths:         install=${ARTEX_HOME}  state=${ARTEX_STATE}"
+}
+
+cmd_logs() {
+    local follow="" n="50"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f) follow=1; shift ;;
+            -n) [[ $# -ge 2 ]] || die "-n requires a value"; n="$2"; shift 2 ;;
+            -h|--help) usage; return 0 ;;
+            *) die "unknown logs option: $1" ;;
+        esac
+    done
+    if [[ ! -f "$log_file" ]]; then
+        log "no log file yet (${log_file})."
+        return 0
+    fi
+    if [[ -n "$follow" ]]; then
+        tail -n "$n" -f "$log_file"
+    else
+        tail -n "$n" "$log_file"
+    fi
+}
+
+cmd_token() {
+    if [[ -s "$setup_token_file" ]]; then
+        cat "$setup_token_file"
+        return 0
+    fi
+    warn "no setup token recorded (the server may already have an admin password, or never ran)."
+    return 1
+}
+
+cmd_credentials() {
+    report_urls
+    log "username:      ${ADMIN_USER}"
+    if [[ -s "$admin_password_file" ]]; then
+        log "password:      $(cat "$admin_password_file")  (file: ${admin_password_file})"
+    else
+        log "password:      (not on file — set via /setup, or let the next artex start auto-create it)"
+    fi
+    if [[ -s "$operator_token_file" ]]; then
+        log "operator JWT:  ${operator_token_file} (7-day TTL; refreshed by artex start; feeds the MCP bridge)"
+    else
+        log "operator JWT:  none recorded (run artex start, or forward ARTEX_TOKEN from the host)"
+    fi
+}
+
+cmd_url() {
+    printf '%s\n' "$console_url"
+    local ip tsip
+    if ip="$(server_ip)" && [[ -n "$ip" ]]; then
+        printf 'http://%s:%s\n' "$ip" "$bind_port"
+    fi
+    if tsip="$(tailscale ip -4 2>/dev/null | head -n1)" && [[ -n "$tsip" ]]; then
+        printf 'http://%s:%s\n' "$tsip" "$bind_port"
+    fi
+}
+
+cmd="${1:-status}"
+[[ $# -gt 0 ]] && shift
+case "$cmd" in
+    start)   cmd_start "$@" ;;
+    stop)    cmd_stop ;;
+    restart) cmd_stop; cmd_start ;;
+    status)  cmd_status ;;
+    logs)    cmd_logs "$@" ;;
+    token)   cmd_token ;;
+    credentials) cmd_credentials ;;
+    url)     cmd_url ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; die "unknown command: $cmd" ;;
+esac

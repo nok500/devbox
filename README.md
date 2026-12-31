@@ -1,4 +1,4 @@
-# Isolated Agent Dev Containers (`devbox`)
+# devbox: isolated agent containers
 
 A reusable [Development Containers (`containers.dev`)](https://containers.dev/) setup for running local coding agent sessions safely isolated from your host OS.
 
@@ -29,6 +29,15 @@ Every container boots with:
 │       ├── start-tailscaled.sh                    # Optional rootless userspace tailscaled helper
 │       └── rex-ts-status.sh                       # Inspect Rex + Tailscale URL/login status
 ├── templates/
+│   ├── artex/
+│   │   ├── Dockerfile                             # Base + ARTEX pentest platform (server, MCP bridge, PostgreSQL) & Linux RE tools (devbox-artex)
+│   │   ├── scripts/
+│   │   │   ├── 10-artex-platform.sh               # Boot hook: start the local ARTEX platform (skipped when ARTEX_URL is set)
+│   │   │   ├── 20-artex-mcp.sh                    # Boot hook registering artex-mcp-server into OpenCode & Pi
+│   │   │   └── artex                              # artex control script (start/stop/status/logs/token/url)
+│   │   ├── smoke-test.sh                          # CI verification test for devbox-artex
+│   │   └── .devcontainer/
+│   │       └── devcontainer.json                  # Standard containers.dev config (devbox-artex)
 │   ├── default/
 │   │   └── .devcontainer/
 │   │       └── devcontainer.json                  # Standard containers.dev config (devbox-base)
@@ -348,13 +357,110 @@ Templates live under `templates/<name>/` and build on top of `devbox-base`:
 | Image | Template | Contents |
 | --- | --- | --- |
 | `ghcr.io/nok500/devbox-base:latest` | `default` | Base image (`ssh`, `curl`, `git`, `mise`, `rex`, `tailscale`, `pi`, `opencode`) |
+| `ghcr.io/nok500/devbox-artex:latest` | `artex` | Base + [ARTEX](https://github.com/BaaRai/ARTEX) pentest platform (server + PostgreSQL + MCP bridge for OpenCode & Pi), plus `adb` and `gdb`, `binutils`, `file`, `strace`, `patchelf`, `xxd` |
 | `ghcr.io/nok500/devbox-rea:latest` | `rea` | Base + [REA (`morluto/rea`)](https://github.com/morluto/rea) pre-registered for OpenCode & Pi, plus `gdb`, `binutils`, `file`, `strace`, `patchelf`, `xxd` |
 
 Run any template directly (shorthand `devbox-<name>:latest` automatically pulls `ghcr.io/nok500/devbox-<name>:latest` if not cached locally):
 
 ```bash
+# container: devbox-rea-project (image component + project name)
 devbox up /path/to/project --image=devbox-rea:latest
 ```
+
+### ARTEX platform template
+
+The `artex` template runs the [ARTEX](https://github.com/BaaRai/ARTEX)
+autonomous pentest platform *inside* the devbox, next to your own projects:
+the single Go binary (Next.js console embedded, built from a pinned source
+tag), PostgreSQL 15, `adb` for device testing, the `artex-android-surface`
+APK extractor, and the `artex-mcp-server` bridge pre-registered for OpenCode
+& Pi. Point ARTEX at artifacts you own — e.g. an APK your project just
+built — and let its agents inspect, test and report.
+
+On first boot the `10-artex-platform.sh` hook starts PostgreSQL and the
+server (idempotent — recreating the devbox never disturbs a healthy
+instance). The platform then sets itself up completely: it claims the
+one-time `/setup` token with a generated admin password, and issues an
+operator JWT that feeds the MCP bridge. Show everything you need to log in:
+
+```bash
+artex credentials   # console URLs, admin username + password, JWT location
+artex url           # console URLs: inside the devbox, from the host, via tailscale
+```
+
+Open the **from host** URL in your host browser — the container IP is
+routable over the Docker bridge, and no host port is published, so several
+artex devboxes can run side by side. Log in as `ARTEX` with the password
+above, then add an LLM provider under **System → LLM** before creating
+tasks. Prefer your own admin password from the start? Set
+`ARTEX_NO_AUTO_SETUP=1` (host env or `.env`, before `devbox up`) and claim
+`/setup` yourself with the token from `artex token`. The control script
+covers the rest:
+
+| Command | Purpose |
+| --- | --- |
+| `artex start` / `stop` / `restart` | Manage PostgreSQL + the server (`stop` leaves PostgreSQL running; `start`/`restart` also refresh the operator JWT) |
+| `artex status` | Server/database health, console URLs, install paths |
+| `artex logs [-n N] [-f]` | Server log (rotated at 50 MB) |
+| `artex credentials` | Console login (admin password) + operator JWT location |
+| `artex token` | Re-print the recorded one-time `/setup` token |
+| `artex url` | Console URLs (container IP + tailscale IP when available) |
+
+Override the defaults with `ARTEX_BIND_ADDR` (default `0.0.0.0:8787`) and
+`ARTEX_PROXY_ADDR` (traffic-capture proxy, default `127.0.0.1:8788`).
+
+**Pentesting your own APKs.** Build the app as usual (e.g. `./gradlew
+assembleDebug`), then either let ARTEX agents ingest it (the `android_apk`
+task profile and the `android-surface` / `android-device` skills ship with
+the install) or extract the static surface yourself and hand it over:
+
+```bash
+artex-android-surface -o android_surface.json path/to/app-debug.apk
+```
+
+`adb` works over the network from inside the container (`adb connect
+<phone-ip>:5555`); USB devices need pass-through args added to the
+devcontainer `runArgs`.
+
+**MCP bridge.** The `20-artex-mcp.sh` hook registers `artex-mcp-server` into
+OpenCode & Pi on every boot. Its agents can inspect companies, tasks,
+coverage and findings, and start tasks or finding retests (turbo stays off by
+default: target-gate decisions remain in the Web UI). The instance URL
+resolves as `ARTEX_URL` passthrough → the local platform's recorded URL →
+`http://127.0.0.1:8787`, and the operator Bearer token as `ARTEX_TOKEN`
+passthrough → `~/.local/state/artex/operator-token` — auto-issued on first
+start and rotated on every `artex start`/`restart`, with the registration
+kept in sync (JWTs are valid for 7 days; recreate the devbox after a week of
+continuous uptime). For an *external* ARTEX instance, forward the connection
+from the host:
+
+```bash
+# .env (or per-project .env.devbox)
+DEVBOX_PASSTHROUGH_ENV="ARTEX_URL ARTEX_TOKEN"
+```
+
+Setting `ARTEX_URL` also switches the template to an *external* ARTEX
+instance: the boot hooks then skip the local platform and register the
+bridge against the forwarded URL (recreate the devbox after changing
+either value).
+
+**Notes.**
+
+- *Data lifetime:* PostgreSQL data and ARTEX state (`~/.local/share/artex`)
+  live in the container filesystem — they survive stop/start but are lost on
+  `devbox rm` / `--rebuild`. Export findings/reports before tearing down.
+- *Admin password:* changing it in the console leaves
+  `~/.local/state/artex/admin-password` stale — the next `artex start`
+  warns about the failed login; update the file, or forward `ARTEX_TOKEN`
+  from the host instead.
+- *Security posture:* the server runs in ARTEX's documented development
+  modes (`ARTEX_SANDBOX=off`, `ARTEX_ALLOW_UNISOLATED=1`): no Docker socket,
+  non-root start, so agent isolation is degraded (agents run as `dev` and
+  can read the server's keys, config and DB credentials). Suitable for
+  targets you own or are authorized to test; egress enforcement is off.
+- *Version pin:* bump `ARG ARTEX_VERSION` in `templates/artex/Dockerfile`
+  (CI rebuilds weekly), or build locally with
+  `docker build templates/artex --build-arg ARTEX_VERSION=vX.Y.Z`.
 
 ### Adding a new template
 
