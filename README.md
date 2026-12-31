@@ -136,7 +136,7 @@ Running bare `devbox` in a terminal opens the interactive three-pane TUI
 
 ### Spin up a dev container for any project
 
-No `.devcontainer/` folder is required in the target repo — `devbox up` lets you pick from the available images in `DEVBOX_REGISTRY` (defaulting to `devbox-base:latest`), names the container `devbox-<project-name>`, and prints the Tailscale name and URL once the container is ready:
+No `.devcontainer/` folder is required in the target repo — `devbox up` lets you pick from the available images in `DEVBOX_REGISTRY` (defaulting to `devbox-base:latest`), names the container `devbox-<project-name>` on the base image or `devbox-<image>-<project-name>` on any other image (e.g. `devbox-artex-my-project`), and prints the Tailscale name and URL once the container is ready:
 
 ```bash
 devbox up ~/path/to/my-project
@@ -154,7 +154,8 @@ devbox up ~/path/to/my-project -y
 # Refresh the latest image from GHCR before starting
 devbox up ~/path/to/my-project --pull
 
-# Custom container & Tailscale name -> devbox-agent-1 (defaults to devbox-<project-name>)
+# Custom container & Tailscale name -> devbox-agent-1 (defaults to
+# devbox-<project-name>, or devbox-<image>-<project-name> on non-base images)
 devbox up ~/path/to/my-project --name agent-1
 
 # Opt-in host SSH agent forwarding (disabled by default for safety)

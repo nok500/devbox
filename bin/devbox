@@ -32,7 +32,10 @@ Commands:
     --force                      Overwrite existing .devcontainer/devcontainer.json
 
   up [dir] [options]             Start (or create) an isolated dev container for [dir]
-    --name, --hostname <name>    Container & Tailscale name: devbox-<name> (default: devbox-<project-name>)
+    --name, --hostname <name>    Container & Tailscale name: devbox-<name> (default:
+                                 devbox-<image>-<project-name> for non-base images,
+                                 e.g. devbox-artex-my-app; plain devbox-<project-name>
+                                 on the base image)
     --image <name:tag>           Container image to use (skips interactive image picker;
                                  shorthand like devbox-rea:latest pulls from GHCR if not local)
     -y, --yes                    Skip interactive image selection and use default image
@@ -63,7 +66,7 @@ Commands:
 Examples:
   devbox doctor
   devbox up ~/projects/my-app
-  devbox up ~/projects/my-app --image=devbox-rea:latest
+  devbox up ~/projects/my-app --image=devbox-rea:latest  # container: devbox-rea-my-app
   devbox up ~/projects/my-app --name myapp --ssh-agent
   devbox build --template rea
   devbox status devbox-my-app
@@ -149,6 +152,38 @@ format_devbox_name() {
     fi
 }
 
+# Naming component of an image reference: the repo part after the last '/',
+# without tag or digest. devbox base images yield an empty component (the
+# container keeps the plain devbox-<project> name); devbox-<template> images
+# yield <template>; any other image yields its repo name verbatim
+# (e.g. ghcr.io/acme/tools:1.2 -> tools).
+image_name_component() {
+    local image="$1"
+    local repo="${image##*/}"
+    repo="${repo%%:*}"
+    repo="${repo%%@*}"
+    case "$repo" in
+        devbox-base) printf '' ;;
+        devbox-*)    printf '%s' "${repo#devbox-}" ;;
+        *)           printf '%s' "$repo" ;;
+    esac
+}
+
+# Container name for a project on a given image: devbox-<project> on the base
+# image, devbox-<image>-<project> on any other image (e.g. devbox-artex-
+# my-project). Sanitization is handled by format_devbox_name.
+format_devbox_name_for_image() {
+    local image="$1"
+    local project="$2"
+    local component
+    component="$(image_name_component "$image")"
+    if [[ -z "$component" ]]; then
+        format_devbox_name "$project"
+    else
+        format_devbox_name "${component}-${project}"
+    fi
+}
+
 find_devcontainer_cli() {
     if command -v devcontainer >/dev/null 2>&1; then
         DEVCONTAINER_CMD=(devcontainer)
@@ -209,6 +244,22 @@ find_container_by_name_or_id() {
             printf '%s' "$cid"
             return 0
         fi
+    fi
+
+    # 2b. Image-qualified names: on a non-base image the container is named
+    #     devbox-<image>-<project>, so a bare project name matches by suffix
+    #     (e.g. "myapp" -> devbox-artex-myapp). Ambiguous matches are not
+    #     resolved: warn and fall through to the standard not-found error.
+    local suffix_matches
+    suffix_matches="$(docker ps "${ps_flags[@]}" --filter "label=devbox.managed=true" --filter "name=-${query}$" --format '{{.Names}}\t{{.ID}}' || true)"
+    if [[ -n "$suffix_matches" ]]; then
+        local suffix_count
+        suffix_count="$(wc -l <<<"$suffix_matches")"
+        if [[ "$suffix_count" -eq 1 ]]; then
+            printf '%s' "$(cut -f2 <<<"$suffix_matches")"
+            return 0
+        fi
+        warn "Multiple dev containers end with '-${query}' ($(cut -f1 <<<"$suffix_matches" | sed 's|^/||' | paste -sd, -)); pass the full container name instead."
     fi
 
     # 3. Container ID prefix (restricted to devbox-managed containers)
@@ -902,6 +953,29 @@ cmd_init() {
     log "Created ${dest} (template: ${template})"
 }
 
+# Detect a container-name collision for the current $container_name and
+# validate the Tailscale hostname against an existing container of the same
+# workspace. Relies on the caller's scope (cmd_up locals) for $workspace,
+# $rebuild, $container_name and $ts_hostname; assigns $existing_by_name and
+# $creating_new in the caller's scope.
+check_container_name_collision() {
+    existing_by_name="$(docker ps -a --filter "name=^/${container_name}$" --format '{{.ID}}' | head -n 1)"
+    creating_new=true
+    if [[ -n "$existing_by_name" ]]; then
+        local existing_ws existing_hn
+        existing_ws="$(docker inspect --format '{{ index .Config.Labels "devbox.workspace" }}' "$existing_by_name" 2>/dev/null || true)"
+        existing_hn="$(docker inspect --format '{{ index .Config.Labels "devbox.hostname" }}' "$existing_by_name" 2>/dev/null || true)"
+        if [[ "$existing_ws" != "$workspace" ]]; then
+            die "Container name '${container_name}' is already in use${existing_ws:+ (workspace: ${existing_ws})}. Pass --name <custom> or remove it first."
+        elif [[ "$rebuild" != "true" ]]; then
+            creating_new=false
+            if [[ -n "$existing_hn" && "$existing_hn" != "$ts_hostname" ]]; then
+                die "Container '${container_name}' already exists with Tailscale hostname '${existing_hn}'. Pass --rebuild to recreate it."
+            fi
+        fi
+    fi
+}
+
 cmd_up() {
     local target_dir=""
     local hostname_override=""
@@ -966,11 +1040,21 @@ cmd_up() {
     local base_name
     base_name="$(basename "$workspace")"
 
+    local base_config
+    base_config="$(project_devcontainer_path "$workspace")"
+
+    local effective_image="${image_override:-$DEVBOX_IMAGE}"
+    local force_image_override="false"
+    [[ -n "$image_override" ]] && force_image_override="true"
+
+    # Name the container after the project, embedding the image component for
+    # non-base images (devbox-<image>-<project>, e.g. devbox-artex-my-project);
+    # the base image keeps the plain devbox-<project>. --name/--hostname wins.
     local container_name
     if [[ -n "$hostname_override" ]]; then
         container_name="$(format_devbox_name "$hostname_override")"
     else
-        container_name="$(format_devbox_name "$base_name")"
+        container_name="$(format_devbox_name_for_image "$effective_image" "$base_name")"
     fi
 
     local ts_hostname
@@ -985,31 +1069,30 @@ cmd_up() {
     # Detect container name collisions before calling devcontainer CLI
     local existing_by_name=""
     local creating_new=true
-    existing_by_name="$(docker ps -a --filter "name=^/${container_name}$" --format '{{.ID}}' | head -n 1)"
-    if [[ -n "$existing_by_name" ]]; then
-        local existing_ws existing_hn
-        existing_ws="$(docker inspect --format '{{ index .Config.Labels "devbox.workspace" }}' "$existing_by_name" 2>/dev/null || true)"
-        existing_hn="$(docker inspect --format '{{ index .Config.Labels "devbox.hostname" }}' "$existing_by_name" 2>/dev/null || true)"
-        if [[ "$existing_ws" != "$workspace" ]]; then
-            die "Container name '${container_name}' is already in use${existing_ws:+ (workspace: ${existing_ws})}. Pass --name <custom> or remove it first."
-        elif [[ "$rebuild" != "true" ]]; then
-            creating_new=false
-            if [[ -n "$existing_hn" && "$existing_hn" != "$ts_hostname" ]]; then
-                die "Container '${container_name}' already exists with Tailscale hostname '${existing_hn}'. Pass --rebuild to recreate it."
-            fi
-        fi
-    fi
-
-    local base_config
-    base_config="$(project_devcontainer_path "$workspace")"
-
-    local effective_image="${image_override:-$DEVBOX_IMAGE}"
-    local force_image_override="false"
-    [[ -n "$image_override" ]] && force_image_override="true"
+    check_container_name_collision
 
     # Prompt to choose from available registry images when creating/rebuilding without --image
     if [[ -z "$image_override" && -z "$base_config" && "$creating_new" == "true" && "$non_interactive" != "true" && -t 0 && -t 1 ]]; then
+        local previous_image="$effective_image"
         effective_image="$(prompt_select_image)"
+        if [[ "$effective_image" != "$previous_image" ]]; then
+            # The name embeds the image component: recompute it (and the
+            # Tailscale hostname when derived from the name) and re-check.
+            local stale_container="$existing_by_name"
+            if [[ -z "$hostname_override" ]]; then
+                container_name="$(format_devbox_name_for_image "$effective_image" "$base_name")"
+                if [[ -z "${REX_TAILSCALE_HOSTNAME:-}" ]]; then
+                    ts_hostname="$container_name"
+                fi
+                check_container_name_collision
+                if [[ "$rebuild" == "true" && -n "$stale_container" && "$stale_container" != "$existing_by_name" ]]; then
+                    # --rebuild recreates this workspace's container; the one
+                    # under the previous (pre-prompt) name is now stale.
+                    docker exec -u dev "$stale_container" rex --autostart=false server stop >/dev/null 2>&1 || true
+                    docker rm -f "$stale_container" >/dev/null 2>&1 || true
+                fi
+            fi
+        fi
     fi
 
     if [[ -n "$existing_by_name" && "$rebuild" == "true" ]]; then
