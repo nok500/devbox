@@ -642,7 +642,7 @@ fn render_devboxes_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     // behind a separator; when discovery failed, note why instead.
     if !app.remote.is_empty() {
         rows.push(Line::from(Span::styled(
-            " ── remote (tailscale) ──",
+            " ── remote ──",
             dim_bold,
         )));
         for (i, r) in app.remote.iter().enumerate() {
@@ -1342,7 +1342,7 @@ mod tests {
         let completed = term.draw(|f| render(f, &mut app)).unwrap();
         let text = screen(&completed);
         assert!(text.contains("devbox-local"));
-        assert!(text.contains("── remote (tailscale) ──"));
+        assert!(text.contains("── remote ──"));
         // Probed peer: online, session count, HTTPS URL.
         assert!(text.contains("devbox-remote-a"));
         assert!(text.contains("online"));

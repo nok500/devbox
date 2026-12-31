@@ -251,7 +251,7 @@ TUI with three stacked panes:
 3. **Devboxes (bottom, 25%)** — every devbox container in any state (name,
    state, status, workspace), the same data as `devbox ls`, with live refresh.
    Devboxes running on **other tailnet machines** are listed below a
-   `── remote (tailscale) ──` separator: they are discovered from
+   `── remote ──` separator: they are discovered from
    `tailscale status` peers whose hostname starts with `devbox-` (deduplicated
    against the local containers' `devbox.hostname` label) and probed through
    their rex server for session count, uptime and HTTPS URL. Remote rows offer
