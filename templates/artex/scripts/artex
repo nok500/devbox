@@ -23,10 +23,13 @@
 #   token            print the recorded one-time /setup token
 #   credentials      show the console login and operator JWT locations
 #   url              print the console URLs
-#   llm status       show LLM env config, engine state and saved profiles
-#   llm apply [--force]  save the ARTEX_LLM_* env config as the default profile
-#                      (auto mode skips when profiles exist; --force overwrites)
-#   llm test         send a real request to the saved LLM config
+#   llm status       show LLM env config, declared profiles, engine state and
+#                    saved profiles
+#   llm apply [--force]  save the ARTEX_LLM_* env config as the "default"
+#                      profile (auto mode skips when it exists; --force
+#                      overwrites); reconcile ARTEX_LLM_PROFILES_JSON named
+#                      profiles by name, activate the default-flagged entry
+#   llm test [name]  send a real request to the active profile, or by name
 #
 set -euo pipefail
 
@@ -44,7 +47,7 @@ log() { printf '[artex] %s\n' "$*"; }
 warn() { printf '[artex] WARNING: %s\n' "$*" >&2; }
 die() { printf '[artex] ERROR: %s\n' "$*" >&2; exit 1; }
 
-usage() { sed -n '3,29p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,32p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # --- derived values ----------------------------------------------------------
 
@@ -201,6 +204,20 @@ llm_configured() {
     return 1
 }
 
+# True when ARTEX_LLM_PROFILES_JSON holds a non-empty JSON array of profile
+# entries — the [[llm]] records from the global devbox config
+# (~/.config/devbox/config.toml), serialized by bin/devbox and forwarded
+# through the template's remoteEnv. Entries are reconciled as named ARTEX
+# profiles by `artex llm apply` (see llm_apply_profile_list).
+llm_profiles_configured() {
+    local json="${ARTEX_LLM_PROFILES_JSON:-}"
+    [[ -n "$json" && "$json" != "[]" ]] || return 1
+    # jq -e: exit 0 only for a non-empty array; malformed JSON exits non-zero
+    # too — normalize everything to a clean 0/1 predicate.
+    jq -e 'type == "array" and length > 0' <<<"$json" >/dev/null 2>&1 || return 1
+    return 0
+}
+
 # Prints host:port of an http(s) URL, defaulting the port per scheme (the
 # private-endpoint allowlist matches exact host:port entries; portless
 # entries are skipped by ARTEX). Returns 1 when unparseable or not http(s).
@@ -248,17 +265,28 @@ merge_allowlist() {
 # ARTEX refuses model requests to private/loopback endpoints unless the exact
 # host:port is listed in ARTEX_LLM_PRIVATE_ENDPOINTS (host.docker.internal:11434
 # for a host Ollama, 172.17.0.1:11434 for the Docker bridge gateway, ...).
-# Derive the configured base URL's host:port and merge it in, so local models
-# work without manual allowlist editing. Public endpoints are never blocked
-# regardless of the allowlist, so merging our own is always safe.
+# Derive the host:port of the flat config's base URL and of every named
+# profile's base_url, and merge them all in, so local models (including
+# several on different LAN machines) work without manual allowlist editing.
+# Public endpoints are never blocked regardless of the allowlist, so merging
+# our own is always safe.
 llm_private_endpoints() {
     local merged="${ARTEX_LLM_PRIVATE_ENDPOINTS:-}"
     local base="${ARTEX_LLM_BASE_URL:-}"
-    [[ -n "$base" ]] || { printf '%s\n' "$merged"; return 0; }
-    local hostport
-    hostport="$(url_hostport "$base")" || true
-    [[ -n "$hostport" ]] || { printf '%s\n' "$merged"; return 0; }
-    merge_allowlist "$merged" "$hostport"
+    if [[ -n "$base" ]]; then
+        local hostport
+        hostport="$(url_hostport "$base")" || true
+        [[ -n "$hostport" ]] && merged="$(merge_allowlist "$merged" "$hostport")"
+    fi
+    if llm_profiles_configured; then
+        local u hp
+        while read -r u; do
+            [[ -n "$u" ]] || continue
+            hp="$(url_hostport "$u")" || continue
+            merged="$(merge_allowlist "$merged" "$hp")"
+        done < <(jq -r '.[] | .base_url // empty' <<<"$ARTEX_LLM_PROFILES_JSON" 2>/dev/null)
+    fi
+    printf '%s\n' "$merged"
 }
 
 # The instance to talk API to: ARTEX_URL passthrough (external instance or
@@ -332,6 +360,36 @@ llm_profile_payload() {
         --arg custom_headers "${ARTEX_LLM_CUSTOM_HEADERS:-}" \
         --argjson context_window_k "$ctx_k" \
         '{provider: $provider, model: $model, base_url: $base_url, proxy: $proxy, api_key: $api_key, custom_headers: $custom_headers, context_window_k: $context_window_k}'
+}
+
+# Builds the POST /api/llm/profiles body from one ARTEX_LLM_PROFILES_JSON
+# entry. "format" carries the entry's provider; api_key_env is resolved in
+# this container (the variable must already be in the environment — e.g. via
+# DEVBOX_PASSTHROUGH_ENV or the global config's [env] table). ARTEX defaults
+# for omitted fields: streaming = true, context_window_k 0 = 200K, priority 0.
+llm_profile_json_to_payload() {
+    local entry="$1"
+    local api_key api_key_env
+    api_key="$(jq -r '.api_key // empty' <<<"$entry")"
+    api_key_env="$(jq -r '.api_key_env // empty' <<<"$entry")"
+    if [[ -n "$api_key_env" ]]; then
+        if [[ -n "${!api_key_env:-}" ]]; then
+            api_key="${!api_key_env}"
+        else
+            warn "profile \"$(jq -r '.name' <<<"$entry")\" references ${api_key_env}, but it is not set in this devbox; saving without a key (forward it via DEVBOX_PASSTHROUGH_ENV or the global config's [env] table)."
+        fi
+    fi
+    jq -c \
+        --arg name "$(jq -r '.name' <<<"$entry")" \
+        --arg format "$(jq -r '.provider' <<<"$entry")" \
+        --arg model "$(jq -r '.model' <<<"$entry")" \
+        --arg base_url "$(jq -r '.base_url // empty' <<<"$entry")" \
+        --arg proxy "$(jq -r '.proxy // empty' <<<"$entry")" \
+        --arg api_key "$api_key" \
+        '{name: $name, format: $format, model: $model, base_url: $base_url, proxy: $proxy, api_key: $api_key}
+         + (if has("context_window_k") then {context_window_k: .context_window_k} else {} end)
+         + (if has("priority") then {priority: .priority} else {} end)
+         + (if has("streaming") then {streaming: .streaming} else {} end)' <<<"$entry"
 }
 
 # --- admin account & operator token -------------------------------------------
@@ -613,6 +671,30 @@ cmd_llm_status() {
     allowlist="$(llm_private_endpoints)"
     log "  allowlist:       ARTEX_LLM_PRIVATE_ENDPOINTS=${allowlist:-<empty>}"
 
+    if llm_profiles_configured; then
+        log "declared profiles (ARTEX_LLM_PROFILES_JSON):"
+        local env_status="{}" k line
+        while read -r k; do
+            [[ -n "$k" ]] || continue
+            if [[ -n "${!k:-}" ]]; then
+                env_status="$(jq -c --arg k "$k" '. + {($k): "set"}' <<<"$env_status")"
+            else
+                env_status="$(jq -c --arg k "$k" '. + {($k): "unset"}' <<<"$env_status")"
+            fi
+        done < <(jq -r '.[].api_key_env // empty' <<<"$ARTEX_LLM_PROFILES_JSON" 2>/dev/null | sort -u)
+        while read -r line; do
+            log "$line"
+        done < <(jq -r --argjson env_status "$env_status" '
+            .[] |
+            "  \(.name): \(.provider)/\(.model)"
+            + (if .base_url then "  base=\(.base_url)" else "" end)
+            + (if (.context_window_k // 0) > 0 then "  ctx=\(.context_window_k)K" else "" end)
+            + (if .default then "  (default)" else "" end)
+            + (if .api_key then "  key=inline"
+               elif .api_key_env then "  key=\(.api_key_env) [\(if $env_status[.api_key_env] == "set" then "ok" else "NOT SET" end)]"
+               else "" end)' <<<"$ARTEX_LLM_PROFILES_JSON" 2>/dev/null)
+    fi
+
     if [[ -f "$log_file" ]]; then
         local engine
         engine="$(grep -F '[engine] LLM' "$log_file" | tail -n1)" || true
@@ -635,40 +717,30 @@ cmd_llm_status() {
         <<<"$profiles" 2>/dev/null || true
 }
 
-cmd_llm_apply() {
-    local force="false"
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --force) force="true"; shift ;;
-            -h|--help) usage; return 0 ;;
-            *) die "unknown llm apply option: $1" ;;
-        esac
-    done
-    if ! llm_configured; then
-        log "no ARTEX_LLM_* configuration in the environment; nothing to apply."
-        return 0
-    fi
-    local payload
-    payload="$(llm_profile_payload)"
+# Flat flow: save the ARTEX_LLM_* env config as the profile named "default"
+# (POST /api/llm always edits that name). Auto mode skips when a profile
+# named "default" already exists, so console edits survive reboots — and
+# named profiles from ARTEX_LLM_PROFILES_JSON no longer block the flat flow.
+# The skip check runs before the payload is built, so a partial flat config
+# skips cleanly instead of dying on the missing provider/model.
+llm_apply_env_profile() {
+    local base="$1" token="$2" force="$3"
 
-    local base token
-    base="$(llm_api_url)"
-    token="$(llm_api_token)"
-    [[ -n "$token" ]] || die "no operator token for ${base}; run 'artex start' (auto-setup) or forward ARTEX_TOKEN."
-
-    # Auto mode never clobbers console edits: skip when any profile exists.
     if [[ "$force" != "true" ]]; then
         local existing n
         if existing="$(llm_api_get "$base" /api/llm/profiles "$token")"; then
-            n="$(jq -r '.profiles | length' <<<"$existing" 2>/dev/null || echo 1)"
+            n="$(jq -r '[.profiles[] | select(.name == "default")] | length' <<<"$existing" 2>/dev/null || echo 1)"
             if [[ "$n" != "0" ]]; then
-                log "${n} LLM profile(s) already saved; leaving them alone (console edits win). Re-apply the env config with: artex llm apply --force"
+                log "profile \"default\" already saved; leaving it alone (console edits win). Re-apply the env config with: artex llm apply --force"
                 return 0
             fi
         else
             die "could not list profiles at ${base} (instance running? token valid?). Apply without the check: artex llm apply --force"
         fi
     fi
+
+    local payload
+    payload="$(llm_profile_payload)"
 
     log "applying env LLM config to ${base} (default profile)..."
     llm_api_post "$base" /api/llm "$token" "$payload" || die "could not reach ${base}/api/llm."
@@ -679,7 +751,139 @@ cmd_llm_apply() {
     fi
 }
 
+# Named flow: reconcile every ARTEX_LLM_PROFILES_JSON entry as an ARTEX
+# profile, matched by name (llm_profiles.name is UNIQUE — an entry whose
+# name exists is updated in place, a new one is created). The config is a
+# declaration: console edits to declared profiles are overwritten on the
+# next apply. The entry flagged default = true is activated; with none
+# flagged, the first entry is activated only when nothing is active yet.
+# Malformed entries (unknown provider, missing name/model) are skipped with
+# a warning so one bad record cannot take the whole reconcile down.
+llm_apply_profile_list() {
+    local base="$1" token="$2"
+
+    local existing
+    existing="$(llm_api_get "$base" /api/llm/profiles "$token")" \
+        || die "could not list profiles at ${base} (instance running? token valid?)."
+
+    # Snapshot before any write: reconciliation never changes which profile
+    # is active, so this answers "is anything active yet?" for the fallback.
+    local had_active="true"
+    if [[ "$(jq -r '[.profiles[] | select(.is_default)] | length' <<<"$existing" 2>/dev/null || echo 1)" == "0" ]]; then
+        had_active="false"
+    fi
+
+    local count i entry name provider model existing_id payload body action saved_id
+    local first_saved_id="" default_saved_id=""
+    count="$(jq -r 'length' <<<"$ARTEX_LLM_PROFILES_JSON")"
+    for ((i = 0; i < count; i++)); do
+        entry="$(jq -c ".[${i}]" <<<"$ARTEX_LLM_PROFILES_JSON")"
+        name="$(jq -r '.name // empty' <<<"$entry")"
+        provider="$(jq -r '.provider // empty' <<<"$entry")"
+        model="$(jq -r '.model // empty' <<<"$entry")"
+        if [[ -z "$name" || -z "$model" ]]; then
+            warn "skipping profile entry ${i}: 'name' and 'model' are required (got name='${name}' model='${model}')."
+            continue
+        fi
+        case "$provider" in
+            openai|openai-responses|anthropic|ollama|bedrock-gateway) ;;
+            *)
+                warn "skipping profile \"${name}\": unknown provider '${provider}' (expected one of: openai, openai-responses, anthropic, ollama, bedrock-gateway)."
+                continue
+                ;;
+        esac
+
+        existing_id="$(jq -r --arg n "$name" '[.profiles[] | select(.name == $n)][0].id // empty' <<<"$existing" 2>/dev/null || true)"
+        payload="$(llm_profile_json_to_payload "$entry")"
+        if [[ -n "$existing_id" && "$existing_id" =~ ^[0-9]+$ ]]; then
+            body="$(jq -c --argjson id "$existing_id" '. + {id: $id}' <<<"$payload")"
+            action="updated"
+        else
+            body="$payload"
+            action="created"
+        fi
+
+        llm_api_post "$base" /api/llm/profiles "$token" "$body" \
+            || die "could not reach ${base}/api/llm/profiles."
+        if [[ ! "$REPLY_CODE" =~ ^2 ]]; then
+            die "saving profile \"${name}\" failed (HTTP ${REPLY_CODE}): ${REPLY_BODY}"
+        fi
+        saved_id="$(jq -r '.id // empty' <<<"$REPLY_BODY" 2>/dev/null || true)"
+        [[ "$saved_id" =~ ^[0-9]+$ ]] || die "unexpected response saving profile \"${name}\" (HTTP ${REPLY_CODE}): ${REPLY_BODY}"
+        log "LLM profile \"${name}\" ${action} (id ${saved_id})."
+        if [[ -z "$first_saved_id" ]]; then
+            first_saved_id="$saved_id"
+        fi
+        if [[ "$(jq -r '.default // false' <<<"$entry")" == "true" ]]; then
+            default_saved_id="$saved_id"
+        fi
+    done
+
+    # Activation: the default-flagged entry wins. With none flagged, the
+    # first entry is activated only when no profile is active yet — an
+    # existing active profile (e.g. one chosen in the console) is never
+    # displaced by a config that does not ask for activation.
+    local activate_id=""
+    if [[ -n "$default_saved_id" ]]; then
+        activate_id="$default_saved_id"
+    elif [[ "$had_active" != "true" && -n "$first_saved_id" ]]; then
+        activate_id="$first_saved_id"
+    fi
+    if [[ -z "$activate_id" ]]; then
+        if [[ "$had_active" == "true" ]]; then
+            log "no profile flagged default and one is already active; leaving activation alone."
+        else
+            log "no profile flagged default; nothing to activate."
+        fi
+        return 0
+    fi
+    llm_api_post "$base" /api/llm/profiles/active "$token" \
+        "$(jq -cn --argjson id "$activate_id" '{id: $id}')" \
+        || die "could not reach ${base}/api/llm/profiles/active."
+    if [[ "$REPLY_CODE" =~ ^2 ]]; then
+        log "activated profile id ${activate_id}."
+    else
+        die "activating profile id ${activate_id} failed (HTTP ${REPLY_CODE}): ${REPLY_BODY}"
+    fi
+}
+
+cmd_llm_apply() {
+    local force="false"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --force) force="true"; shift ;;
+            -h|--help) usage; return 0 ;;
+            *) die "unknown llm apply option: $1" ;;
+        esac
+    done
+
+    local have_flat="false" have_profiles="false"
+    if llm_configured; then have_flat="true"; fi
+    if llm_profiles_configured; then have_profiles="true"; fi
+    if [[ "$have_flat" != "true" && "$have_profiles" != "true" ]]; then
+        log "no ARTEX_LLM_* configuration in the environment; nothing to apply."
+        return 0
+    fi
+
+    local base token
+    base="$(llm_api_url)"
+    token="$(llm_api_token)"
+    [[ -n "$token" ]] || die "no operator token for ${base}; run 'artex start' (auto-setup) or forward ARTEX_TOKEN."
+
+    if [[ "$have_flat" == "true" ]]; then
+        llm_apply_env_profile "$base" "$token" "$force"
+    fi
+    if [[ "$have_profiles" == "true" ]]; then
+        llm_apply_profile_list "$base" "$token"
+    fi
+}
+
 cmd_llm_test() {
+    local target="${1:-}"
+    if [[ $# -gt 1 ]]; then
+        die "usage: artex llm test [name]"
+    fi
+
     local base token
     base="$(llm_api_url)"
     token="$(llm_api_token)"
@@ -688,10 +892,19 @@ cmd_llm_test() {
     # Test what is actually saved (the source of truth after an apply,
     # including console edits); fall back to the env config when no profile
     # exists yet. profile_id makes the server test the stored route and key.
+    # A name argument tests that profile instead of the active one.
     local payload pid profiles
     pid=""
-    if profiles="$(llm_api_get "$base" /api/llm/profiles "$token")"; then
-        pid="$(jq -r '([.profiles[] | select(.is_default)][0].id) // .profiles[0].id // empty' <<<"$profiles" 2>/dev/null || true)"
+    profiles="$(llm_api_get "$base" /api/llm/profiles "$token")" || profiles=""
+    if [[ -n "$profiles" ]]; then
+        if [[ -n "$target" ]]; then
+            pid="$(jq -r --arg n "$target" '([.profiles[] | select(.name == $n)][0].id) // empty' <<<"$profiles" 2>/dev/null || true)"
+            [[ -n "$pid" ]] || die "no saved LLM profile named \"${target}\"."
+        else
+            pid="$(jq -r '([.profiles[] | select(.is_default)][0].id) // .profiles[0].id // empty' <<<"$profiles" 2>/dev/null || true)"
+        fi
+    elif [[ -n "$target" ]]; then
+        die "cannot look up profile \"${target}\" (instance running? token valid?)."
     fi
     if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]]; then
         payload="$(jq -cn --argjson id "$pid" '{profile_id: $id}')"
@@ -722,18 +935,22 @@ cmd_llm() {
     esac
 }
 
-cmd="${1:-status}"
-[[ $# -gt 0 ]] && shift
-case "$cmd" in
-    start)   cmd_start "$@" ;;
-    stop)    cmd_stop ;;
-    restart) cmd_stop; cmd_start ;;
-    status)  cmd_status ;;
-    logs)    cmd_logs "$@" ;;
-    token)   cmd_token ;;
-    credentials) cmd_credentials ;;
-    url)     cmd_url ;;
-    llm)     cmd_llm "$@" ;;
-    -h|--help|help) usage ;;
-    *) usage >&2; die "unknown command: $cmd" ;;
-esac
+# Only run when executed directly, so the script can be sourced for its
+# helper functions (e.g. unit-testing the LLM profile helpers).
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    cmd="${1:-status}"
+    [[ $# -gt 0 ]] && shift
+    case "$cmd" in
+        start)   cmd_start "$@" ;;
+        stop)    cmd_stop ;;
+        restart) cmd_stop; cmd_start ;;
+        status)  cmd_status ;;
+        logs)    cmd_logs "$@" ;;
+        token)   cmd_token ;;
+        credentials) cmd_credentials ;;
+        url)     cmd_url ;;
+        llm)     cmd_llm "$@" ;;
+        -h|--help|help) usage ;;
+        *) usage >&2; die "unknown command: $cmd" ;;
+    esac
+fi

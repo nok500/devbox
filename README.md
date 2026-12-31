@@ -318,6 +318,65 @@ The binary is looked up at `tui/target/release/devbox-tui`, then on `PATH`, or
 via `$DEVBOX_TUI_BIN`. Without a TTY (or without the binary), bare `devbox`
 prints the usual usage instead.
 
+### Optional: Global config (`~/.config/devbox/config.toml`)
+
+`devbox up` and `devbox doctor` read an optional global TOML config from
+`${XDG_CONFIG_HOME:-$HOME/.config}/devbox/config.toml` — machine-wide
+defaults for every project. Precedence (later layers win):
+
+1. `~/.config/devbox/config.toml` — global (this file)
+2. `<repo>/.env` — repo-wide
+3. `<project>/.env.devbox` — per project
+
+Empty values are inert at **every** layer: an empty `[env]` entry is skipped,
+and an empty `KEY=` in a `.env`/`.env.devbox` file never blanks out a non-empty
+value from an earlier layer (template placeholders like `DEVBOX_PASSTHROUGH_ENV=`
+ship empty, so they can't shadow your global config). A later layer only wins
+when it actually sets a value.
+
+Two sections:
+
+- **`[env]`** — plain environment variables, exported before `.env` /
+  `.env.devbox` are read: machine-wide values like `DEVBOX_PASSTHROUGH_ENV`,
+  `ANTHROPIC_API_KEY`, or `ARTEX_LLM_*` defaults. Empty values are skipped,
+  so placeholders stay inert until you fill them in.
+- **`[[llm]]`** — an array of named LLM profiles, used by the
+  [artex template](#artex-platform-template): every boot, each entry is
+  reconciled as an ARTEX profile by `name` (created or updated — the config
+  is a declaration, so console edits to declared profiles are overwritten on
+  the next boot). The entry flagged `default = true` is activated, and every
+  `base_url`'s `host:port` joins the private-endpoint allowlist
+  automatically. See **LLM configuration** below.
+
+```toml
+[env]
+ANTHROPIC_API_KEY = ""
+DEVBOX_PASSTHROUGH_ENV = "ANTHROPIC_API_KEY"
+
+# Two local models on two LAN machines:
+[[llm]]
+name = "basalt-a"
+provider = "openai"             # openai | openai-responses | anthropic | ollama | bedrock-gateway
+model = "basalt-8b"
+base_url = "http://192.168.1.10:8081/v1"
+context_window_k = 16
+default = true                  # activated on boot
+
+[[llm]]
+name = "basalt-b"
+provider = "openai"
+model = "basalt-70b"
+base_url = "http://192.168.1.11:8082/v1"
+context_window_k = 32
+api_key_env = "OPENAI_API_KEY"  # optional; resolved inside the devbox
+```
+
+Per `[[llm]]` entry: `name`, `provider`, `model` are required; `base_url`,
+`proxy`, `api_key` *or* `api_key_env`, `context_window_k` (0–1000, 0 = ARTEX
+default), `priority` (failover chain, higher first), `default` (bool) and
+`streaming` (bool, default true) are optional. An invalid config is reported
+by `devbox doctor` and skipped with a warning on `devbox up` — never fatal.
+
 ### Optional: Mounting Extra Host Paths (`.env` / `.env.devbox`)
 
 If a project needs access to additional local host paths (for example, SDKs, shared libraries, datasets, or local toolchains referenced in the project's `AGENTS.md`), add them to `DEVBOX_EXTRA_MOUNTS` in `.env` (for all containers) or in `<project>/.env.devbox` (for a single project):
@@ -414,16 +473,17 @@ covers the rest:
 | `artex credentials` | Console login (admin password) + operator JWT location |
 | `artex token` | Re-print the recorded one-time `/setup` token |
 | `artex url` | Console URLs (container IP + tailscale IP when available) |
-| `artex llm status` | LLM env config, engine state and saved profiles |
-| `artex llm apply [--force]` | Save the `ARTEX_LLM_*` env config as the default profile (auto mode skips when profiles exist) |
-| `artex llm test` | Send a real completion request to the saved config |
+| `artex llm status` | LLM env config, declared profiles, engine state and saved profiles |
+| `artex llm apply [--force]` | Save the `ARTEX_LLM_*` env config as the `"default"` profile (auto mode skips when it exists; `--force` overwrites) and reconcile the global config's `[[llm]]` named profiles by name |
+| `artex llm test [name]` | Send a real completion request to the active profile — or to the named one |
 
 Override the defaults with `ARTEX_BIND_ADDR` (default `0.0.0.0:8787`) and
 `ARTEX_PROXY_ADDR` (traffic-capture proxy, default `127.0.0.1:8788`).
 
 **LLM configuration.** The engine needs a model. Set `ARTEX_LLM_*` vars in
-the host `.env` (or a per-project `.env.devbox`) and they reach the devbox on
-every boot:
+the host `.env`, a per-project `.env.devbox`, or the global config's `[env]`
+table (see [Global config](#optional-global-config-homedotconfigdevboxconfigtoml))
+and they reach the devbox on every boot:
 
 ```bash
 # .env — a local Ollama on the host machine
@@ -464,20 +524,63 @@ The config is applied in two layers:
    That is what makes it visible in the console and what sets
    `ARTEX_LLM_CONTEXT_WINDOW_K` — the env bootstrap cannot express it, and a
    local model left at the 200K default overflows before compaction. Auto
-   apply only happens on a fresh instance (no profiles saved), so console
-   edits are never clobbered by a reboot; re-apply the env config over them
-   with `artex llm apply --force`. Inspect with `artex llm status`, verify
-   the endpoint with `artex llm test` (sends a real completion).
+   mode skips when a profile named `default` already exists, so console
+   edits to it are never clobbered by a reboot; re-apply the env config over
+   them with `artex llm apply --force`.
+
+**Multiple named profiles.** The flat flow configures exactly one model. To
+run several — e.g. two basalt checkpoints on two LAN machines — declare them
+in the global config's `[[llm]]` table (see
+[Global config](#optional-global-config-homedotconfigdevboxconfigtoml)):
+
+```toml
+# ~/.config/devbox/config.toml
+[[llm]]
+name = "basalt-a"
+provider = "openai"
+model = "basalt-8b"
+base_url = "http://192.168.1.10:8081/v1"
+context_window_k = 16
+default = true
+
+[[llm]]
+name = "basalt-b"
+provider = "openai"
+model = "basalt-70b"
+base_url = "http://192.168.1.11:8082/v1"
+context_window_k = 32
+```
+
+`bin/devbox` serializes the entries into `ARTEX_LLM_PROFILES_JSON`, the
+template forwards it, and the same boot hook reconciles every entry as an
+ARTEX profile by `name`: existing names are updated in place, new ones
+created. The config is a declaration — console edits to declared profiles
+are overwritten on the next boot (profiles you manage in the console alone
+are never touched). The `default = true` entry is activated; with none
+flagged, the first entry is activated only when nothing is active yet.
+Inspect with `artex llm status` (declared + saved), verify a specific one
+with `artex llm test basalt-b` (sends a real completion). Note that
+`ARTEX_LLM_PROFILES_JSON` — like every `remoteEnv` var — lives in the boot
+context (boot hooks, the artex server start), not in interactive shells: the
+rex daemon scrubs its environment by design, and shells only receive
+`DEVBOX_PASSTHROUGH_ENV` vars via `~/.local/state/devbox/env.sh`. That is
+deliberate — the JSON can carry inline `api_key` values that should not leak
+into every shell. In a pane, `artex llm status` and `artex llm test <name>`
+read the saved profiles from the API, so they work regardless.
 
 ARTEX refuses model requests to private/loopback endpoints unless their
 exact `host:port` is allowlisted. The template derives the
-`ARTEX_LLM_BASE_URL` host:port automatically and merges it into the
-server's `ARTEX_LLM_PRIVATE_ENDPOINTS` — no manual allowlist step for local
-models. Public endpoints are never blocked, so the merge is always safe.
+`ARTEX_LLM_BASE_URL` and every named profile `base_url` host:port
+automatically and merges them into the server's
+`ARTEX_LLM_PRIVATE_ENDPOINTS` — no manual allowlist step for local models
+on any machine. Public endpoints are never blocked, so the merge is always
+safe.
 
-A saved config wins over the env vars at server restart, and the console
-stays the source of truth. When running local models, size them per
-ARTEX's [local-models doc](https://github.com/BaaRai/ARTEX/blob/main/docs/local-models.md)
+A saved config wins over the env vars at server restart. For profiles
+declared in the global config, the config wins over the console again on
+the next boot; otherwise the console stays the source of truth. When
+running local models, size them per ARTEX's
+[local-models doc](https://github.com/BaaRai/ARTEX/blob/main/docs/local-models.md)
 — parallel slots ≈ workers + 3, prompt budget and `run_seconds` — those are
 console settings the template does not automate.
 

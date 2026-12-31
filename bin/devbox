@@ -63,7 +63,15 @@ Commands:
   tui                            Interactive workspace launcher & container
                                  dashboard (built from tui/ via cargo; or set
                                  DEVBOX_TUI_BIN)
-  doctor                         Check Docker, devcontainer CLI, .env, and base image
+  doctor                         Check Docker, devcontainer CLI, .env, global
+                                 config, and base image
+
+Configuration (later layers win):
+  ~/.config/devbox/config.toml   Global defaults: [env] variables and [[llm]]
+                                 named profiles (artex template); honors
+                                 $XDG_CONFIG_HOME
+  <repo>/.env                    Repo-wide overrides
+  <project>/.env.devbox          Per-project overrides
 
 Examples:
   devbox doctor
@@ -79,16 +87,214 @@ EOF
 
 load_env_file() {
     local env_file="$1"
-    if [[ -f "$env_file" ]]; then
-        set -a
-        # shellcheck disable=SC1090
-        source "$env_file"
-        set +a
+    [[ -f "$env_file" ]] || return 0
+
+    # Empty assignments (KEY=, KEY="", KEY='') are inert placeholders — the
+    # same rule as the global config's [env] table. They must not blank out a
+    # non-empty value an earlier layer already exported (e.g. a repo .env
+    # placeholder shadowing the global config), while a later layer with a
+    # real value still wins. Remember the previous values and restore them
+    # after sourcing.
+    local line var restore
+    local -a restores=()
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(\"\"|'')?[[:space:]]*(#.*)?$ ]] || continue
+        var="${BASH_REMATCH[2]}"
+        if [[ -n "${!var:-}" ]]; then
+            restores+=("$var=${!var}")
+        fi
+    done < "$env_file"
+
+    set -a
+    # shellcheck disable=SC1090
+    source "$env_file"
+    set +a
+
+    if [[ ${#restores[@]} -gt 0 ]]; then
+        for restore in "${restores[@]}"; do
+            export "$restore"
+        done
     fi
+}
+
+# Global config: ${XDG_CONFIG_HOME:-$HOME/.config}/devbox/config.toml — the
+# lowest-precedence layer, loaded before the repo .env and the project
+# .env.devbox. [env] exports plain variables; the [[llm]] array of named
+# profiles is serialized into ARTEX_LLM_PROFILES_JSON, which the artex
+# template forwards into the devbox (artex llm apply reconciles the entries
+# as ARTEX profiles by name).
+global_config_path() {
+    printf '%s\n' "${XDG_CONFIG_HOME:-${HOME}/.config}/devbox/config.toml"
+}
+
+# Prints `export KEY='value'` lines (shlex-quoted) for the config's [env]
+# table, plus one `export ARTEX_LLM_PROFILES_JSON=<compact json>` line when
+# [[llm]] entries exist. Strict: any problem produces a one-line message on
+# stderr, a non-zero exit and nothing on stdout. Empty [env] values are
+# skipped — placeholders in a fresh config stay inert until filled in.
+global_config_snippet() {
+    local path="$1"
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "python3 is required to parse ${path}" >&2
+        return 1
+    fi
+    python3 - "$path" <<'PYEOF'
+import json
+import re
+import shlex
+import sys
+
+path = sys.argv[1]
+
+
+def fail(msg):
+    print(f"{path}: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    fail("python3 3.11+ (tomllib) is required to parse the global config")
+
+try:
+    with open(path, "rb") as fh:
+        data = tomllib.load(fh)
+except tomllib.TOMLDecodeError as exc:
+    fail(f"invalid TOML: {exc}")
+except OSError as exc:
+    fail(str(exc))
+
+IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+PROVIDERS = {"openai", "openai-responses", "anthropic", "ollama", "bedrock-gateway"}
+ENTRY_KEYS = {
+    "name", "provider", "model", "base_url", "proxy", "api_key", "api_key_env",
+    "context_window_k", "priority", "default", "streaming",
+}
+
+for section in data:
+    if section not in {"env", "llm"}:
+        fail(f"unknown top-level section [{section}] (expected [env] or [[llm]])")
+
+out = []
+
+env = data.get("env", {})
+if not isinstance(env, dict):
+    fail("[env] must be a table")
+for key, value in env.items():
+    if not IDENT.match(key):
+        fail(f"[env] key {key!r} is not a valid variable name")
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, (int, float)):
+        text = str(value)
+    else:
+        fail(f"[env] {key} must be a string or number, got {type(value).__name__}")
+    if text == "":
+        continue  # placeholder: empty means "no opinion", stays inert
+    out.append(f"export {key}={shlex.quote(text)}")
+
+profiles = data.get("llm", [])
+if not isinstance(profiles, list):
+    fail("[[llm]] must be an array of tables")
+seen = set()
+flagged = 0
+entries = []
+for idx, entry in enumerate(profiles, start=1):
+    if not isinstance(entry, dict):
+        fail(f"[[llm]] entry {idx} must be a table")
+    unknown = set(entry) - ENTRY_KEYS
+    if unknown:
+        fail(f"[[llm]] entry {idx}: unknown key(s): {', '.join(sorted(unknown))}")
+    name = entry.get("name")
+    if not isinstance(name, str) or not name.strip():
+        fail(f"[[llm]] entry {idx}: 'name' is required")
+    name = name.strip()
+    if name in seen:
+        fail(f"[[llm]] duplicate profile name {name!r}")
+    seen.add(name)
+    provider = entry.get("provider")
+    if not isinstance(provider, str) or provider.strip() not in PROVIDERS:
+        fail(
+            f"[[llm]] entry {name!r}: 'provider' must be one of: "
+            + ", ".join(sorted(PROVIDERS))
+        )
+    model = entry.get("model")
+    if not isinstance(model, str) or not model.strip():
+        fail(f"[[llm]] entry {name!r}: 'model' is required")
+    item = {"name": name, "provider": provider.strip(), "model": model.strip()}
+    for opt in ("base_url", "proxy", "api_key", "api_key_env"):
+        value = entry.get(opt)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            fail(f"[[llm]] entry {name!r}: {opt} must be a non-empty string")
+        item[opt] = value.strip()
+    if "api_key" in item and "api_key_env" in item:
+        fail(f"[[llm]] entry {name!r}: set either api_key or api_key_env, not both")
+    if "api_key_env" in item and not IDENT.match(item["api_key_env"]):
+        fail(
+            f"[[llm]] entry {name!r}: api_key_env "
+            f"{item['api_key_env']!r} is not a valid variable name"
+        )
+    for int_key in ("context_window_k", "priority"):
+        value = entry.get(int_key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            fail(f"[[llm]] entry {name!r}: {int_key} must be an integer")
+        item[int_key] = value
+    ctx = item.get("context_window_k")
+    if ctx is not None and not 0 <= ctx <= 1000:
+        fail(f"[[llm]] entry {name!r}: context_window_k must be 0-1000")
+    for bool_key in ("default", "streaming"):
+        value = entry.get(bool_key)
+        if value is None:
+            continue
+        if not isinstance(value, bool):
+            fail(f"[[llm]] entry {name!r}: {bool_key} must be a boolean")
+        item[bool_key] = value
+    if item.get("default") is True:
+        flagged += 1
+    entries.append(item)
+if flagged > 1:
+    fail("at most one [[llm]] entry may set default = true")
+
+if entries:
+    out.append(
+        "export ARTEX_LLM_PROFILES_JSON="
+        + shlex.quote(json.dumps(entries, separators=(",", ":")))
+    )
+
+for line in out:
+    print(line)
+PYEOF
+}
+
+# Loads the global config into the environment. Best effort: an invalid or
+# unreadable config warns and is skipped, never fatal — the .env layers must
+# not depend on it. 'devbox doctor' reports the parse status explicitly.
+load_global_config() {
+    local cfg
+    cfg="$(global_config_path)"
+    [[ -f "$cfg" ]] || return 0
+    local snippet
+    # Only stdout (the export lines) is captured; the parser's error message
+    # goes straight to stderr, so stray warnings can never end up in the eval.
+    if ! snippet="$(global_config_snippet "$cfg")"; then
+        warn "ignoring global config ${cfg} (see error above)"
+        return 0
+    fi
+    [[ -n "$snippet" ]] || return 0
+    eval "$snippet" || warn "failed to apply global config ${cfg}"
+    return 0
 }
 
 load_config() {
     local workspace="${1:-}"
+    load_global_config
     load_env_file "${REPO_ROOT}/.env"
     if [[ -n "$workspace" && -f "${workspace}/.env.devbox" ]]; then
         load_env_file "${workspace}/.env.devbox"
@@ -2039,6 +2245,19 @@ cmd_doctor() {
         fi
     else
         echo "[warn] ${REPO_ROOT}/.env not found. Copy from ${REPO_ROOT}/.env.example"
+    fi
+
+    local gcfg doctor_snippet
+    gcfg="$(global_config_path)"
+    if [[ -f "$gcfg" ]]; then
+        if doctor_snippet="$(global_config_snippet "$gcfg" 2>&1 >/dev/null)"; then
+            echo "[ok] global config parsed (${gcfg})"
+        else
+            echo "[!!] global config ${gcfg} is invalid: ${doctor_snippet}"
+            echo "       (ignored on 'devbox up'; fix the file or remove it)"
+        fi
+    else
+        echo "[info] no global config (${gcfg})"
     fi
 
     if command -v docker >/dev/null 2>&1 && docker image inspect "$DEVBOX_IMAGE" >/dev/null 2>&1; then

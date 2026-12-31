@@ -102,11 +102,12 @@ grep -q "llama3.2" <<<"${llm_status}" || fail "llm status missing the saved prof
 # are handled by the server env bootstrap alone
 hook_silent="$(env -u ARTEX_LLM_PROVIDER -u ARTEX_LLM_MODEL -u ARTEX_LLM_BASE_URL \
     -u ARTEX_LLM_PROXY -u ARTEX_LLM_API_KEY -u ARTEX_LLM_CUSTOM_HEADERS \
-    -u ARTEX_LLM_STREAM -u ARTEX_LLM_CONTEXT_WINDOW_K /etc/devbox/boot.d/15-artex-llm.sh)"
+    -u ARTEX_LLM_STREAM -u ARTEX_LLM_CONTEXT_WINDOW_K -u ARTEX_LLM_PROFILES_JSON \
+    /etc/devbox/boot.d/15-artex-llm.sh)"
 [[ -z "${hook_silent}" ]] || fail "LLM hook was not silent without config (got: ${hook_silent})"
 hook_keys="$(env -u ARTEX_LLM_PROVIDER -u ARTEX_LLM_MODEL -u ARTEX_LLM_BASE_URL \
     -u ARTEX_LLM_PROXY -u ARTEX_LLM_API_KEY -u ARTEX_LLM_CUSTOM_HEADERS \
-    -u ARTEX_LLM_STREAM -u ARTEX_LLM_CONTEXT_WINDOW_K \
+    -u ARTEX_LLM_STREAM -u ARTEX_LLM_CONTEXT_WINDOW_K -u ARTEX_LLM_PROFILES_JSON \
     OPENAI_API_KEY=sk-smoke /etc/devbox/boot.d/15-artex-llm.sh)"
 [[ -z "${hook_keys}" ]] || fail "LLM hook triggered on a bare API key (got: ${hook_keys})"
 
@@ -115,6 +116,90 @@ hook_keys="$(env -u ARTEX_LLM_PROVIDER -u ARTEX_LLM_MODEL -u ARTEX_LLM_BASE_URL 
 if artex llm test >/dev/null 2>&1; then
     fail "llm test unexpectedly passed against a dead endpoint"
 fi
+
+# --- named LLM profiles (ARTEX_LLM_PROFILES_JSON) ------------------------------
+# bin/devbox serializes the [[llm]] entries of the global config
+# (~/.config/devbox/config.toml) into this var; the template's remoteEnv
+# forwards it into the devbox. Two stand-in LAN model servers on the gateway
+# IP (nothing is dialed — saving a profile only needs the private-endpoint
+# guard to accept the route).
+export ARTEX_LLM_PROFILES_JSON="$(jq -cn \
+    --arg a "http://${GW_IP}:11434/v1" --arg b "http://${GW_IP}:11435/v1" \
+    '[{name: "basalt-a", provider: "openai", model: "basalt-8b", base_url: $a, context_window_k: 8},
+      {name: "basalt-b", provider: "ollama", model: "basalt-70b", base_url: $b, context_window_k: 16, default: true, streaming: false}]')"
+
+# cmd_start derives the allowlist from the flat base_url AND every profile
+# base_url — restart so the server env picks up both endpoints.
+artex stop >/dev/null
+artex start >/dev/null
+curl -sf http://127.0.0.1:8787/api/health >/dev/null || fail "health not ok after the profiles restart"
+srv_pid="$(cat "${HOME}/.local/state/artex/artex.pid")"
+srv_environ="$(tr '\0' '\n' < "/proc/${srv_pid}/environ" 2>/dev/null || true)"
+grep -q "ARTEX_LLM_PRIVATE_ENDPOINTS=.*${GW_IP}:11434" <<<"${srv_environ}" \
+    || fail "allowlist missing the flat endpoint after restart"
+grep -q "ARTEX_LLM_PRIVATE_ENDPOINTS=.*${GW_IP}:11435" <<<"${srv_environ}" \
+    || fail "allowlist missing the profile endpoint after restart"
+# the operator JWT rotates on every start — re-read it before any API call
+op_jwt="$(cat "${HOME}/.local/state/artex/operator-token")"
+
+hook_out="$(/etc/devbox/boot.d/15-artex-llm.sh)"
+grep -q 'profile "default" already saved' <<<"${hook_out}" \
+    || fail "flat flow did not skip alongside named profiles (got: ${hook_out})"
+grep -q 'LLM profile "basalt-a" created' <<<"${hook_out}" || fail "basalt-a not created (got: ${hook_out})"
+grep -q 'LLM profile "basalt-b" created' <<<"${hook_out}" || fail "basalt-b not created (got: ${hook_out})"
+grep -q 'activated profile id' <<<"${hook_out}" || fail "default-flagged profile not activated (got: ${hook_out})"
+
+profiles_json="$(curl -sf -H "Authorization: Bearer ${op_jwt}" http://127.0.0.1:8787/api/llm/profiles)"
+jq -e '
+    (.profiles | length) == 3
+    and ((.profiles | map(.name) | sort) == ["basalt-a", "basalt-b", "default"])
+    and ([.profiles[] | select(.name == "basalt-a")]
+         | length == 1 and .[0].format == "openai" and .[0].model == "basalt-8b"
+         and .[0].context_window_k == 8 and .[0].streaming == true and .[0].is_default == false)
+    and ([.profiles[] | select(.name == "basalt-b")]
+         | length == 1 and .[0].format == "ollama" and .[0].model == "basalt-70b"
+         and .[0].context_window_k == 16 and .[0].streaming == false and .[0].is_default == true)
+' <<<"${profiles_json}" >/dev/null || fail "named profiles wrong: ${profiles_json}"
+
+# config-as-declaration: a second run updates in place — no duplicates
+hook_out2="$(/etc/devbox/boot.d/15-artex-llm.sh)"
+grep -q 'LLM profile "basalt-a" updated' <<<"${hook_out2}" || fail "basalt-a re-run did not update (got: ${hook_out2})"
+grep -q 'LLM profile "basalt-b" updated' <<<"${hook_out2}" || fail "basalt-b re-run did not update (got: ${hook_out2})"
+curl -sf -H "Authorization: Bearer ${op_jwt}" http://127.0.0.1:8787/api/llm/profiles \
+    | jq -e '(.profiles | length) == 3' >/dev/null || fail "hook re-run duplicated the named profiles"
+
+# config edits propagate on the next apply
+ARTEX_LLM_PROFILES_JSON="$(jq -c 'map(if .name == "basalt-a" then .model = "basalt-8b-edited" else . end)' <<<"${ARTEX_LLM_PROFILES_JSON}")"
+artex llm apply >/dev/null
+profiles_json="$(curl -sf -H "Authorization: Bearer ${op_jwt}" http://127.0.0.1:8787/api/llm/profiles)"
+jq -e '([.profiles[] | select(.name == "basalt-a")][0].model) == "basalt-8b-edited"' <<<"${profiles_json}" >/dev/null \
+    || fail "config edit did not propagate: ${profiles_json}"
+ARTEX_LLM_PROFILES_JSON="$(jq -c 'map(if .name == "basalt-a" then .model = "basalt-8b" else . end)' <<<"${ARTEX_LLM_PROFILES_JSON}")"
+
+# malformed entries are skipped with a warning; the rest still reconcile
+ARTEX_LLM_PROFILES_JSON="$(jq -c '. + [{name: "bogus", provider: "gpt4-turbo", model: "m"}]' <<<"${ARTEX_LLM_PROFILES_JSON}")"
+hook_warn="$(/etc/devbox/boot.d/15-artex-llm.sh 2>&1 >/dev/null)"
+grep -q "unknown provider 'gpt4-turbo'" <<<"${hook_warn}" \
+    || fail "unknown provider entry did not warn (got: ${hook_warn})"
+curl -sf -H "Authorization: Bearer ${op_jwt}" http://127.0.0.1:8787/api/llm/profiles \
+    | jq -e '(.profiles | length) == 3 and ([.profiles[].name] | index("bogus") == null)' >/dev/null \
+    || fail "unknown-provider entry was saved anyway"
+ARTEX_LLM_PROFILES_JSON="$(jq -c 'map(select(.name != "bogus"))' <<<"${ARTEX_LLM_PROFILES_JSON}")"
+
+llm_status="$(artex llm status)"
+grep -q "declared profiles" <<<"${llm_status}" || fail "llm status missing the declared-profiles section"
+grep -q "basalt-b" <<<"${llm_status}" || fail "llm status missing basalt-b"
+grep -q "(default)" <<<"${llm_status}" || fail "llm status missing the default flag"
+
+# llm test with a name argument: resolves the named profile, then dials the
+# dead endpoint — must fail cleanly (not pass, not crash the script)
+if artex llm test basalt-a >/dev/null 2>&1; then
+    fail "llm test basalt-a unexpectedly passed against a dead endpoint"
+fi
+# unknown name: clean error without dialing anything
+test_err="$(artex llm test no-such-profile 2>&1 >/dev/null)" || true
+grep -q 'no saved LLM profile named "no-such-profile"' <<<"${test_err}" \
+    || fail "llm test with an unknown name did not report cleanly (got: ${test_err})"
 
 # --- live MCP bridge against the running platform ---------------------------
 mcp_out="$(printf '%s\n%s\n' \
