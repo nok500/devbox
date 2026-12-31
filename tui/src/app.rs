@@ -150,7 +150,9 @@ pub enum BottomPhase {
 }
 
 /// The up-console: `devbox up` output captured and streamed into the top
-/// pane (instead of handing the terminal to the CLI).
+/// pane (instead of handing the terminal to the CLI). Interactive: the log
+/// is a scrollable doc (one screen row per line), with a mouse-drag line
+/// selection that `y` copies to the clipboard.
 pub struct UpConsole {
     pub workspace: String,
     pub image: String,
@@ -160,6 +162,28 @@ pub struct UpConsole {
     /// Highlighted lines extracted from a finished run (the Tailscale info
     /// block the bash CLI prints).
     pub summary: Vec<String>,
+    /// First visible doc line (0 = the command echo); clamped during render.
+    pub scroll: usize,
+    /// Stick to the bottom while the stream runs (re-arms at the bottom).
+    pub follow: bool,
+    /// Doc-line viewport height, recorded during render (0 before first draw).
+    pub viewport: usize,
+    /// Line selection endpoints (doc lines), set by mouse drag or `v`.
+    pub sel_anchor: Option<usize>,
+    pub sel_cursor: Option<usize>,
+}
+
+/// What a console doc line is, for styling in the renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocKind {
+    /// The `$ devbox up ...` echo (doc line 0).
+    Cmd,
+    /// A captured output line.
+    Log,
+    /// The blank line before the summary block.
+    Blank,
+    /// A highlighted summary line (Tailscale info).
+    Summary,
 }
 
 impl UpConsole {
@@ -171,6 +195,11 @@ impl UpConsole {
             running: true,
             exit_code: None,
             summary: Vec::new(),
+            scroll: 0,
+            follow: true,
+            viewport: 0,
+            sel_anchor: None,
+            sel_cursor: None,
         }
     }
 
@@ -180,8 +209,89 @@ impl UpConsole {
         if self.lines.len() >= MAX_LINES {
             let drop = self.lines.len() + 1 - MAX_LINES;
             self.lines.drain(..drop);
+            // The doc shifted down by `drop` lines: keep the viewport and
+            // any selection anchored to the same content.
+            self.scroll = self.scroll.saturating_sub(drop);
+            for slot in [&mut self.sel_anchor, &mut self.sel_cursor] {
+                if let Some(v) = slot {
+                    *v = (*v).saturating_sub(drop);
+                }
+            }
         }
         self.lines.push(line);
+    }
+
+    /// Total doc length: command echo + output lines + (once finished, when
+    /// a summary exists) a blank separator and the summary lines.
+    pub fn doc_len(&self) -> usize {
+        1
+            + self.lines.len()
+            + if !self.running && !self.summary.is_empty() {
+                1 + self.summary.len()
+            } else {
+                0
+            }
+    }
+
+    /// What doc line `idx` is (for styling); only meaningful below
+    /// `doc_len()`.
+    pub fn doc_kind(&self, idx: usize) -> DocKind {
+        if idx == 0 {
+            DocKind::Cmd
+        } else if idx <= self.lines.len() {
+            DocKind::Log
+        } else if idx == self.lines.len() + 1 {
+            DocKind::Blank
+        } else {
+            DocKind::Summary
+        }
+    }
+
+    /// Text of doc line `idx` (None when out of range). The copy keeps full
+    /// lines even though the renderer truncates the display.
+    pub fn doc_text(&self, idx: usize) -> Option<String> {
+        if idx >= self.doc_len() {
+            return None;
+        }
+        match self.doc_kind(idx) {
+            DocKind::Cmd => {
+                Some(format!(" $ devbox up {} --image={}", self.workspace, self.image))
+            }
+            DocKind::Log => self.lines.get(idx - 1).cloned(),
+            DocKind::Blank => Some(String::new()),
+            DocKind::Summary => self.summary.get(idx - self.lines.len() - 2).cloned(),
+        }
+    }
+
+    /// Keep the viewport inside the doc.
+    pub fn clamp_scroll(&mut self) {
+        let max = self.doc_len().saturating_sub(self.viewport);
+        if self.scroll > max {
+            self.scroll = max;
+        }
+    }
+
+    /// Selected doc-line range (inclusive), normalised; None when nothing
+    /// is selected.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let (a, b) = (self.sel_anchor?, self.sel_cursor?);
+        Some((a.min(b), a.max(b)))
+    }
+
+    /// True when doc line `idx` falls inside the current selection.
+    pub fn is_selected(&self, idx: usize) -> bool {
+        self.selection().is_some_and(|(a, b)| idx >= a && idx <= b)
+    }
+
+    /// Selected doc lines joined with newlines.
+    pub fn selected_text(&self) -> String {
+        match self.selection() {
+            Some((a, b)) => (a..=b)
+                .filter_map(|i| self.doc_text(i))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => String::new(),
+        }
     }
 }
 
@@ -468,6 +578,14 @@ impl App {
                         console.running = false;
                         console.exit_code = code;
                         console.summary = extract_summary(&console.lines);
+                        // Land on the summary block once the run finishes
+                        // (the old always-tail view showed it); follow mode
+                        // is done once the stream stops.
+                        if !console.summary.is_empty() {
+                            let max = console.doc_len().saturating_sub(console.viewport);
+                            console.scroll = max;
+                        }
+                        console.follow = false;
                     }
                     self.up_pid = None;
                     self.refresh();
@@ -782,29 +900,185 @@ impl App {
         }
     }
 
-    fn on_console_key(&mut self, code: KeyCode) {
-        let Some(console) = &self.console else {
-            return;
+    /// Console keys. Scrolling works while the stream runs (the view follows
+    /// the output until you scroll away); `a`/`enter`/`q` only apply once the
+    /// run finished.
+    fn on_console_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        let (running, viewport) = match &self.console {
+            Some(c) => (c.running, c.viewport),
+            None => return,
         };
-        if console.running {
-            // Output is streaming; only ctrl-c (quit) is honoured.
+        // Vertical motion: half/full pages need the viewport height.
+        let half = (viewport / 2).max(1) as isize;
+        let full = viewport.max(1) as isize;
+        let moved = match (code, ctrl) {
+            (KeyCode::Char('j') | KeyCode::Down, false) => {
+                self.console_scroll_by(1);
+                true
+            }
+            (KeyCode::Char('k') | KeyCode::Up, false) => {
+                self.console_scroll_by(-1);
+                true
+            }
+            (KeyCode::Char('d'), _) => {
+                self.console_scroll_by(half);
+                true
+            }
+            (KeyCode::Char('u'), _) => {
+                self.console_scroll_by(-half);
+                true
+            }
+            (KeyCode::PageDown, false) | (KeyCode::Char('f'), true) => {
+                self.console_scroll_by(full);
+                true
+            }
+            (KeyCode::PageUp, false) | (KeyCode::Char('b'), true) => {
+                self.console_scroll_by(-full);
+                true
+            }
+            (KeyCode::Home, false) | (KeyCode::Char('g'), false) => {
+                self.console_scroll_top();
+                true
+            }
+            (KeyCode::End, false) | (KeyCode::Char('G'), false) => {
+                self.console_scroll_bottom();
+                true
+            }
+            _ => false,
+        };
+        if moved {
+            return;
+        }
+        // Selection + copy.
+        match (code, ctrl) {
+            (KeyCode::Char('v'), false) => {
+                self.console_toggle_select();
+                return;
+            }
+            (KeyCode::Char('y'), false) => {
+                self.copy_selection();
+                return;
+            }
+            (KeyCode::Esc, false) => {
+                // Esc clears the selection first; only closes the console
+                // once the run finished.
+                if self
+                    .console
+                    .as_ref()
+                    .is_some_and(|c| c.sel_anchor.is_some() || c.sel_cursor.is_some())
+                {
+                    self.console_clear_selection();
+                    return;
+                }
+                if !running {
+                    self.close_console();
+                }
+                return;
+            }
+            _ => {}
+        }
+        if running {
+            // Output is streaming; beyond scrolling only ctrl-c (quit) applies.
             return;
         }
         match code {
             // Attach: hand the terminal to `devbox shell <workspace>`.
             KeyCode::Char('a') => {
-                let target = console.workspace.clone();
+                let target = self
+                    .console
+                    .as_ref()
+                    .map(|c| c.workspace.clone())
+                    .unwrap_or_default();
                 self.pending_exec = Some(ExecSpec {
                     args: vec!["shell".to_string(), target],
                     pause_after: false,
                 });
             }
-            KeyCode::Enter | KeyCode::Char('q') | KeyCode::Esc => {
-                self.console = None;
-                self.top_phase = TopPhase::Normal;
-                self.refresh();
-            }
+            KeyCode::Enter | KeyCode::Char('q') => self.close_console(),
             _ => {}
+        }
+    }
+
+    fn close_console(&mut self) {
+        self.console = None;
+        self.top_phase = TopPhase::Normal;
+        self.refresh();
+    }
+
+    /// Scroll the console by `delta` doc lines (clamped). Follow mode sticks
+    /// to the stream while it runs and re-arms only at the bottom.
+    fn console_scroll_by(&mut self, delta: isize) {
+        let Some(c) = &mut self.console else {
+            return;
+        };
+        let max = c.doc_len().saturating_sub(c.viewport);
+        let new = (c.scroll as i64 + delta as i64).clamp(0, max as i64) as usize;
+        c.scroll = new;
+        c.follow = c.running && new >= max;
+    }
+
+    fn console_scroll_top(&mut self) {
+        if let Some(c) = &mut self.console {
+            c.scroll = 0;
+            c.follow = false;
+        }
+    }
+
+    fn console_scroll_bottom(&mut self) {
+        if let Some(c) = &mut self.console {
+            let max = c.doc_len().saturating_sub(c.viewport);
+            c.scroll = max;
+            c.follow = c.running;
+        }
+    }
+
+    /// `v`: start a selection on the top visible line, or clear it.
+    fn console_toggle_select(&mut self) {
+        let Some(c) = &mut self.console else {
+            return;
+        };
+        if c.sel_anchor.is_some() || c.sel_cursor.is_some() {
+            c.sel_anchor = None;
+            c.sel_cursor = None;
+        } else {
+            let doc = c.scroll.min(c.doc_len().saturating_sub(1));
+            c.sel_anchor = Some(doc);
+            c.sel_cursor = Some(doc);
+        }
+    }
+
+    fn console_clear_selection(&mut self) {
+        if let Some(c) = &mut self.console {
+            c.sel_anchor = None;
+            c.sel_cursor = None;
+        }
+    }
+
+    /// `y`: copy the selected console lines to the clipboard.
+    fn copy_selection(&mut self) {
+        let (text, n) = match &self.console {
+            Some(c) => match c.selection() {
+                Some((a, b)) => (c.selected_text(), b - a + 1),
+                None => {
+                    self.status =
+                        Some("no selection - drag with the mouse, or press v to mark a line".to_string());
+                    self.status_set_at = Some(Instant::now());
+                    return;
+                }
+            },
+            None => return,
+        };
+        match copy_to_clipboard(&text) {
+            Ok(how) => {
+                let plural = if n == 1 { "line" } else { "lines" };
+                self.status = Some(format!("copied {n} {plural} to clipboard ({how})"));
+                self.status_set_at = Some(Instant::now());
+            }
+            Err(err) => {
+                self.error = Some(format!("clipboard copy failed: {err}"));
+                self.error_kind = ErrorKind::Action;
+            }
         }
     }
 
@@ -1127,6 +1401,86 @@ impl App {
         }
     }
 
+    /// Left-button press: start a line selection when the click lands in the
+    /// up-console, else focus/select per pane.
+    pub fn on_mouse_down(&mut self, col: u16, row: u16) {
+        // Modal popups and the prune view swallow clicks.
+        if self.prune.is_some() || self.image_pick.is_some() {
+            return;
+        }
+        let over_console = self.console.is_some()
+            && self.top_phase == TopPhase::Console
+            && self.bottom.phase == BottomPhase::Browse
+            && self.pane_rects[0].contains(Position::new(col, row));
+        if over_console {
+            self.focus = Pane::Workspaces;
+            self.pending_g = false;
+            self.pending_z = false;
+            self.quant.clear();
+            let rect = self.pane_rects[0];
+            // Ignore the block borders; map inner rows to doc lines.
+            if row > rect.y && row + 1 < rect.y + rect.height {
+                let inner_row = (row - rect.y - 1) as usize;
+                if let Some(c) = &mut self.console {
+                    if inner_row < c.viewport {
+                        let doc = c.scroll + inner_row;
+                        if doc < c.doc_len() {
+                            // Click selects the line (a plain click marks one
+                            // line; dragging extends it).
+                            c.sel_anchor = Some(doc);
+                            c.sel_cursor = Some(doc);
+                        }
+                    } else {
+                        // Click on the hint row clears the selection.
+                        c.sel_anchor = None;
+                        c.sel_cursor = None;
+                    }
+                }
+            }
+            return;
+        }
+        self.on_mouse_click(col, row);
+    }
+
+    /// Left-button drag: extend the console line selection.
+    pub fn on_mouse_drag(&mut self, col: u16, row: u16) {
+        let Some(c) = &mut self.console else {
+            return;
+        };
+        if c.sel_anchor.is_none() {
+            return;
+        }
+        let rect = self.pane_rects[0];
+        if !rect.contains(Position::new(col, row)) {
+            return;
+        }
+        if row <= rect.y || row + 1 >= rect.y + rect.height {
+            return;
+        }
+        let inner_row = (row - rect.y - 1) as usize;
+        if inner_row < c.viewport {
+            let doc = (c.scroll + inner_row).min(c.doc_len().saturating_sub(1));
+            c.sel_cursor = Some(doc);
+        }
+    }
+
+    /// Mouse wheel: scroll the up-console by a few lines when the pointer is
+    /// over it (hover scrolling; the console does not need focus).
+    pub fn on_mouse_scroll(&mut self, dir: i32, col: u16, row: u16) {
+        if self.prune.is_some() || self.image_pick.is_some() {
+            return;
+        }
+        let over_console = self.console.is_some()
+            && self.top_phase == TopPhase::Console
+            && self.bottom.phase == BottomPhase::Browse
+            && self.pane_rects[0].contains(Position::new(col, row));
+        if !over_console {
+            return;
+        }
+        // A few lines per notch feels right for a log stream.
+        self.console_scroll_by(dir as isize * 3);
+    }
+
     /// Focus whichever section contains `(col, row)`, and select the clicked
     /// row when clicking inside a list pane.
     pub fn on_mouse_click(&mut self, col: u16, row: u16) {
@@ -1252,7 +1606,7 @@ impl App {
                     return;
                 }
                 TopPhase::Console => {
-                    self.on_console_key(code);
+                    self.on_console_key(code, modifiers);
                     return;
                 }
                 TopPhase::Normal | TopPhase::ImagePick => {}
@@ -1494,11 +1848,21 @@ impl App {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         self.on_key(key.code, key.modifiers);
                     }
-                    Event::Mouse(mouse)
-                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
-                    {
-                        self.on_mouse_click(mouse.column, mouse.row);
-                    }
+                    Event::Mouse(mouse) => match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            self.on_mouse_down(mouse.column, mouse.row);
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            self.on_mouse_drag(mouse.column, mouse.row);
+                        }
+                        MouseEventKind::ScrollUp => {
+                            self.on_mouse_scroll(-1, mouse.column, mouse.row);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            self.on_mouse_scroll(1, mouse.column, mouse.row);
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             } else {
@@ -1507,6 +1871,87 @@ impl App {
             }
         }
     }
+}
+
+/// Copy `text` to the system clipboard; returns a short description of the
+/// path used (for the footer status).
+///
+/// Order: helper binaries (`wl-copy` / `xclip` / `pbcopy`) — skipped over
+/// SSH, where the remote clipboard is useless and only the OSC 52 escape can
+/// reach the local one — then OSC 52 as the universal fallback (wrapped for
+/// tmux passthrough when `$TMUX` is set).
+fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+    let ssh =
+        std::env::var_os("SSH_TTY").is_some() || std::env::var_os("SSH_CONNECTION").is_some();
+    if !ssh {
+        for (bin, args) in [
+            ("wl-copy", vec![]),
+            ("xclip", vec!["-selection".to_string(), "clipboard".to_string()]),
+            ("pbcopy", vec![]),
+        ] {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // Spawn error = binary not installed; a non-zero exit = not the
+            // active display server (e.g. wl-copy without a compositor).
+            // Either way, fall through to the next candidate.
+            if let Ok(mut child) = cmd.spawn() {
+                let wrote = child
+                    .stdin
+                    .take()
+                    .and_then(|mut si| si.write_all(text.as_bytes()).ok())
+                    .is_some();
+                let ok = wrote && child.wait().map(|s| s.success()).unwrap_or(false);
+                if ok {
+                    return Ok(bin);
+                }
+            }
+        }
+    }
+    // OSC 52: the terminal itself performs the copy.
+    let b64 = base64_encode(text.as_bytes());
+    let seq = format!("]52;c;{b64}\x07");
+    let out = if std::env::var_os("TMUX").is_some() {
+        format!("\x1bPtmux;\x1b{seq}\x1b\\")
+    } else {
+        format!("\x1b{seq}")
+    };
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(out.as_bytes())
+        .and_then(|_| stdout.flush())
+        .map_err(|e| e.to_string())?;
+    Ok("osc52")
+}
+
+/// Minimal std-only base64 encoder (standard alphabet, `=` padded) for the
+/// OSC 52 payload.
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+            out.push(if chunk.len() > 2 {
+                ALPHABET[n as usize & 63] as char
+            } else {
+                '='
+            });
+        } else {
+            out.push('=');
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1613,5 +2058,224 @@ mod tests {
         assert_eq!(app.focus, Pane::Workspaces);
         app.on_mouse_click(5, 4);
         assert_eq!(app.focus, Pane::Browse);
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
+        // Bytes above 0x7f exercise the unsigned shifts.
+        assert_eq!(base64_encode(b"\xc3\xa9"), "w6k=");
+    }
+
+    #[test]
+    fn console_doc_model() {
+        let mut c = UpConsole::new("/ws".to_string(), "img".to_string());
+        // Doc line 0 is the command echo.
+        assert_eq!(c.doc_len(), 1);
+        assert_eq!(c.doc_kind(0), DocKind::Cmd);
+        assert_eq!(
+            c.doc_text(0).unwrap(),
+            " $ devbox up /ws --image=img"
+        );
+        c.push_line("a".to_string());
+        c.push_line("b".to_string());
+        assert_eq!(c.doc_len(), 3);
+        assert_eq!(c.doc_kind(2), DocKind::Log);
+        assert_eq!(c.doc_text(2).unwrap(), "b");
+        assert_eq!(c.doc_text(3), None);
+        // Finished + summary: blank separator, then the highlighted lines.
+        c.running = false;
+        c.summary = vec!["s1".to_string(), "s2".to_string()];
+        assert_eq!(c.doc_len(), 6);
+        assert_eq!(c.doc_kind(3), DocKind::Blank);
+        assert_eq!(c.doc_kind(4), DocKind::Summary);
+        assert_eq!(c.doc_text(3).unwrap(), "");
+        assert_eq!(c.doc_text(5).unwrap(), "s2");
+        assert_eq!(c.doc_text(6), None);
+        // While running, the summary block does not exist in the doc.
+        let mut c2 = UpConsole::new("/ws".to_string(), "img".to_string());
+        c2.summary = vec!["s".to_string()];
+        assert_eq!(c2.doc_len(), 1);
+    }
+
+    #[test]
+    fn console_buffer_cap_shifts_view_and_selection() {
+        let mut c = UpConsole::new("/ws".to_string(), "img".to_string());
+        for i in 0..4000 {
+            c.push_line(format!("line {i}"));
+        }
+        c.scroll = 100;
+        c.sel_anchor = Some(150);
+        c.sel_cursor = Some(200);
+        // One line over the cap drops the oldest: every doc index shifts down.
+        c.push_line("more".to_string());
+        assert_eq!(c.lines.len(), 4000);
+        assert_eq!(c.lines[0], "line 1");
+        assert_eq!(c.scroll, 99);
+        assert_eq!(c.sel_anchor, Some(149));
+        assert_eq!(c.sel_cursor, Some(199));
+    }
+
+    #[test]
+    fn console_selection_range_and_text() {
+        let mut c = UpConsole::new("/ws".to_string(), "img".to_string());
+        c.push_line("one".to_string());
+        c.push_line("two".to_string());
+        c.push_line("three".to_string());
+        assert!(c.selection().is_none());
+        // Backwards drag normalises.
+        c.sel_anchor = Some(3);
+        c.sel_cursor = Some(1);
+        assert_eq!(c.selection(), Some((1, 3)));
+        assert!(c.is_selected(1) && c.is_selected(3));
+        assert!(!c.is_selected(0) && !c.is_selected(4));
+        // Range (1, 3): the cmd echo at index 0 is outside it.
+        assert_eq!(c.selected_text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn console_scroll_follow_and_clamp() {
+        let mut app = App::new();
+        app.console = Some(UpConsole::new("/ws".to_string(), "img".to_string()));
+        {
+            let c = app.console.as_mut().unwrap();
+            for i in 0..10 {
+                c.push_line(format!("l{i}"));
+            }
+            c.viewport = 4; // doc_len 11 -> max scroll 7
+            c.scroll = 7; // as follow mode would have it
+        }
+        // Scrolling up disarms follow; back at the bottom re-arms it.
+        app.console_scroll_by(-2);
+        let c = app.console.as_ref().unwrap();
+        assert_eq!(c.scroll, 5);
+        assert!(!c.follow);
+        app.console_scroll_by(1000);
+        let c = app.console.as_ref().unwrap();
+        assert_eq!(c.scroll, 7); // clamped
+        assert!(c.follow);
+        app.console_scroll_top();
+        let c = app.console.as_ref().unwrap();
+        assert_eq!(c.scroll, 0);
+        assert!(!c.follow);
+        app.console_scroll_bottom();
+        let c = app.console.as_ref().unwrap();
+        assert_eq!(c.scroll, 7);
+        assert!(c.follow);
+        // Once finished, follow never re-arms (the view is user-controlled).
+        app.console.as_mut().unwrap().running = false;
+        app.console_scroll_by(-3);
+        app.console_scroll_bottom();
+        assert!(!app.console.as_ref().unwrap().follow);
+        // clamp_scroll keeps the viewport inside the doc after shrinking.
+        let c = app.console.as_mut().unwrap();
+        c.scroll = 50;
+        c.clamp_scroll();
+        assert_eq!(c.scroll, 7);
+    }
+
+    #[test]
+    fn console_scroll_keys_work_while_running() {
+        let mut app = App::new();
+        app.console = Some(UpConsole::new("/ws".to_string(), "img".to_string()));
+        {
+            let c = app.console.as_mut().unwrap();
+            for i in 0..20 {
+                c.push_line(format!("l{i}"));
+            }
+            c.viewport = 5; // doc_len 21 -> max scroll 16
+            c.scroll = 16;
+        }
+        // j/k scroll mid-stream (the view follows until scrolled away).
+        app.on_console_key(KeyCode::Char('k'), KeyModifiers::NONE);
+        let c = app.console.as_ref().unwrap();
+        assert_eq!(c.scroll, 15);
+        assert!(!c.follow);
+        // Half/full page steps (clamped at the bottom).
+        app.on_console_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(app.console.as_ref().unwrap().scroll, 16); // 15 + 2 -> clamped
+        app.on_console_key(KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.console.as_ref().unwrap().scroll, 16); // clamped at max
+        // g/G jump to the ends.
+        app.on_console_key(KeyCode::Char('g'), KeyModifiers::NONE);
+        assert_eq!(app.console.as_ref().unwrap().scroll, 0);
+        app.on_console_key(KeyCode::Char('G'), KeyModifiers::NONE);
+        assert_eq!(app.console.as_ref().unwrap().scroll, 16);
+        // While running, q/enter only scroll-quit: the console stays open.
+        app.on_console_key(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.console.is_some());
+        app.on_console_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.console.is_some());
+        // After finishing, q closes it.
+        app.console.as_mut().unwrap().running = false;
+        app.on_console_key(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.console.is_none());
+        assert_eq!(app.top_phase, TopPhase::Normal);
+    }
+
+    #[test]
+    fn console_mouse_selection_and_wheel() {
+        let mut app = App::new();
+        app.console = Some(UpConsole::new("/ws".to_string(), "img".to_string()));
+        app.top_phase = TopPhase::Console;
+        app.pane_rects[0] = Rect::new(0, 0, 40, 10);
+        {
+            let c = app.console.as_mut().unwrap();
+            for i in 0..10 {
+                c.push_line(format!("l{i}"));
+            }
+            c.viewport = 7; // inner height 8 - 1 hint
+            c.scroll = 0;
+        }
+        // Click on inner row 2 (screen row 3) marks doc line 2.
+        app.on_mouse_down(5, 3);
+        let c = app.console.as_ref().unwrap();
+        assert_eq!(c.sel_anchor, Some(2));
+        assert_eq!(c.sel_cursor, Some(2));
+        assert_eq!(app.focus, Pane::Workspaces);
+        // Drag down to screen row 6 -> doc line 5.
+        app.on_mouse_drag(5, 6);
+        assert_eq!(app.console.as_ref().unwrap().sel_cursor, Some(5));
+        // Drags outside the pane are ignored.
+        app.on_mouse_drag(5, 50);
+        assert_eq!(app.console.as_ref().unwrap().sel_cursor, Some(5));
+        // Click on the hint row (last inner row) clears the selection.
+        app.on_mouse_down(5, 8);
+        let c = app.console.as_ref().unwrap();
+        assert!(c.sel_anchor.is_none() && c.sel_cursor.is_none());
+        // Wheel over the console scrolls it (3 lines per notch)...
+        {
+            let c = app.console.as_mut().unwrap();
+            c.viewport = 3; // doc_len 11 -> max scroll 8
+            c.scroll = 2;
+        }
+        app.on_mouse_scroll(1, 5, 3);
+        assert_eq!(app.console.as_ref().unwrap().scroll, 5);
+        // ...but not when the pointer is elsewhere.
+        app.on_mouse_scroll(1, 5, 30);
+        assert_eq!(app.console.as_ref().unwrap().scroll, 5);
+    }
+
+    #[test]
+    fn console_copy_reports_without_selection() {
+        let mut app = App::new();
+        app.console = Some(UpConsole::new("/ws".to_string(), "img".to_string()));
+        app.on_console_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app
+            .status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("no selection")));
+        // `v` marks the top visible line, `y` then copies it.
+        app.on_console_key(KeyCode::Char('v'), KeyModifiers::NONE);
+        assert_eq!(app.console.as_ref().unwrap().sel_anchor, Some(0));
+        app.status = None;
+        app.on_console_key(KeyCode::Char('v'), KeyModifiers::NONE); // v again clears
+        assert!(app.console.as_ref().unwrap().sel_anchor.is_none());
     }
 }

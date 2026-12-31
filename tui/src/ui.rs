@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 use crate::app::{
-    App, BottomPhase, BottomView, ImagePickView, OutputMsg, Pane, TopPhase, UpConsole,
+    App, BottomPhase, BottomView, DocKind, ImagePickView, OutputMsg, Pane, TopPhase,
 };
 use crate::browser::{DirBrowser, Preview};
 use crate::docker::Container;
@@ -114,10 +114,10 @@ fn render_panes(frame: &mut Frame, app: &mut App, body: Rect) {
 
 fn render_workspaces_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     // The up-console replaces the top pane while an `up` is open.
-    if let Some(console) = app.console.as_ref() {
+    if app.console.is_some() {
         app.pane_rects[1] = Rect::default();
         let focused = matches!(app.focus, Pane::Workspaces | Pane::Browse);
-        render_console(frame, console, area, focused);
+        render_console(frame, app, area, focused);
         return;
     }
 
@@ -441,8 +441,14 @@ fn render_preview_column(frame: &mut Frame, browser: &DirBrowser, area: Rect) {
 }
 
 /// The up-console: the captured `devbox up` stream, plus the Tailscale info
-/// block once the run finishes.
-fn render_console(frame: &mut Frame, console: &UpConsole, area: Rect, focused: bool) {
+/// block once the run finishes. Interactive: the log is a scrollable doc —
+/// one screen row per line (truncated with an ellipsis, so a screen row maps
+/// 1:1 to a doc line) — scrolled with the wheel or j/k/d/u/PageUp/PageDown/
+/// g/G, with a mouse-drag line selection that `y` copies.
+fn render_console(frame: &mut Frame, app: &mut App, area: Rect, focused: bool) {
+    let Some(console) = app.console.as_mut() else {
+        return;
+    };
     let border = if focused {
         Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
     } else {
@@ -481,50 +487,51 @@ fn render_console(frame: &mut Frame, console: &UpConsole, area: Rect, focused: b
         .border_style(border);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    // The hint line is pinned to the bottom; the rest is the doc viewport.
+    let doc_h = inner.height.saturating_sub(1) as usize;
+    console.viewport = doc_h;
+    // Follow mode sticks to the stream while it runs.
+    if console.follow && console.running {
+        console.scroll = console.doc_len().saturating_sub(doc_h);
+    }
+    console.clamp_scroll();
 
     let dim = Style::new().fg(Color::DarkGray);
-    let mut lines: Vec<Line> = vec![Line::from(Span::styled(
-        format!(" $ devbox up {} --image={}", console.workspace, console.image),
-        dim,
-    ))];
+    let width = inner.width as usize;
     let hint = if console.running {
-        Line::from(Span::styled(" ctrl-c: quit (stops up) ", dim))
+        Line::from(Span::styled(
+            " j/k/d/u/wheel: scroll | drag: select | y: copy | ctrl-c: quit ",
+            dim,
+        ))
     } else {
         Line::from(Span::styled(
-            " a: attach (shell) | enter/q: back | tab: panes ",
+            " j/k/d/u: scroll | drag: select | v/y: copy | a: attach | enter/q: back ",
             dim,
         ))
     };
 
-    let height = inner.height as usize;
-    if console.running {
-        // Follow the stream: the last lines that fit above the hint.
-        let take = height.saturating_sub(1);
-        let start = console.lines.len().saturating_sub(take);
-        for line in &console.lines[start..] {
-            lines.push(Line::from(line.clone()));
-        }
-    } else {
-        let summary: Vec<Line> = console
-            .summary
-            .iter()
-            .map(|l| {
-                Line::from(Span::styled(
-                    l.clone(),
-                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                ))
-            })
-            .collect();
-        // Reserve room for the summary block (+ blank line) and the hint.
-        let log_space = height.saturating_sub(summary.len() + 2);
-        let start = console.lines.len().saturating_sub(log_space);
-        for line in &console.lines[start..] {
-            lines.push(Line::from(line.clone()));
-        }
-        if !summary.is_empty() {
-            lines.push(Line::from(""));
-            lines.extend(summary);
-        }
+    let end = (console.scroll + doc_h).min(console.doc_len());
+    let mut lines: Vec<Line> = Vec::with_capacity(doc_h + 1);
+    for doc_idx in console.scroll..end {
+        let Some(text) = console.doc_text(doc_idx) else {
+            continue;
+        };
+        let base = match console.doc_kind(doc_idx) {
+            DocKind::Cmd => dim,
+            DocKind::Summary => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            DocKind::Log | DocKind::Blank => Style::new(),
+        };
+        // Selection highlight (mouse drag or `v`).
+        let style = if console.is_selected(doc_idx) {
+            base.add_modifier(Modifier::REVERSED)
+        } else {
+            base
+        };
+        lines.push(Line::from(Span::styled(trunc(&text, width), style)));
     }
     lines.push(hint);
 
@@ -815,9 +822,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         && app.top_phase == TopPhase::Console
     {
         if app.console.as_ref().is_some_and(|c| c.running) {
-            " up is running - output streams here | ctrl-c: quit (stops up) "
+            " up is running - output streams here | scroll: j/k/d/u/wheel | select: drag | y: copy | ctrl-c: quit "
         } else {
-            " a: attach (shell) | enter/q: back | tab: panes "
+            " scroll: j/k/d/u/wheel | drag/v: select | y: copy | a: attach | enter/q: back | tab: panes "
         }
     } else if app.focus == Pane::Workspaces {
         " tab: browse | enter/u: up | q: quit "

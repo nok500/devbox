@@ -263,10 +263,22 @@ to follow the cursor.
 workspace opens the image picker (`j`/`k` move, `enter` starts, `esc`/`q`
 cancels); the shorthand ref goes to the CLI as `up --image=…`, which resolves
 it against `DEVBOX_REGISTRY` (pull, tag, or local-build fallback). The `up`
-run is captured and streamed in a console pane — the terminal is never
-suspended — and when it finishes, the Tailscale name/URL/connect summary is
-shown. `a` attaches (`devbox shell`), `enter`/`q` returns to the list.
-`ctrl-c` during a running `up` quits the TUI and stops the startup.
+run is captured and streamed in a **console pane** — the terminal is never
+suspended — and the console is interactive:
+
+- **Scroll**: mouse wheel over the pane, or `j`/`k` (one line), `d`/`u`
+  (half a page), `PageDown`/`PageUp` (or Ctrl-F/Ctrl-B) a full page, `g`/`G`
+  (or Home/End) to the top/bottom. While the `up` runs, the view follows the
+  output until you scroll away; scrolling back to the bottom re-arms it.
+- **Select & copy**: drag with the left mouse button to mark lines (each
+  screen row is exactly one log line — truncated with `…` for display but
+  copied in full); `v` marks the top visible line, `y` copies the selection,
+  `esc` clears it. The copy uses `wl-copy`/`xclip`/`pbcopy` when available,
+  else an OSC 52 escape (the only route over SSH; some terminals need OSC 52
+  enabled).
+- When the run finishes, the view lands on the Tailscale name/URL/connect
+  summary. `a` attaches (`devbox shell`), `enter`/`q` returns to the list.
+  `ctrl-c` during a running `up` quits the TUI and stops the startup.
 
 Selecting **Line 2 (`Browse directory…`)** or pressing **`o`** opens a
 built-in **ranger-style Miller-column directory browser** inside the top pane
