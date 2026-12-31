@@ -338,6 +338,10 @@ resolve_workspace() {
     (cd "$dir" && pwd -P)
 }
 
+# Docker volumes holding one Tailscale name's HTTPS certificates (keep in sync
+# with tui/src/prune.rs).
+CERT_VOLUME_PREFIX="devbox-certs-"
+
 sanitize_hostname() {
     local raw="$1"
     local clean
@@ -1388,6 +1392,11 @@ cmd_up() {
     # devcontainer.json's `mounts` array supports full Docker mount syntax.
     local extra_mounts=()
 
+    # Keep the node's HTTPS certificates across `devbox rm` / --rebuild: Let's
+    # Encrypt issues only 5 per name per week. boot-services.sh links Rex's
+    # certs directory to this mount; the node identity itself is not kept.
+    extra_mounts+=("source=${CERT_VOLUME_PREFIX}${ts_hostname},target=/var/lib/devbox/rex-certs,type=volume")
+
     if [[ "$use_ssh_agent" == "true" ]]; then
         if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
             log "Forwarding host SSH agent (${SSH_AUTH_SOCK}) into container"
@@ -1783,6 +1792,11 @@ prune_is_stopped_devbox() {
     return 1
 }
 
+# Certificate volumes outlive their containers on purpose (see cmd_up).
+prune_is_cert_volume() {
+    [[ "$1" == "${CERT_VOLUME_PREFIX}"* ]]
+}
+
 prune_collect_volumes() {
     PRUNE_V_NAMES=()
     [[ ${#PRUNE_C_IDS[@]} -gt 0 ]] || return 0
@@ -1790,6 +1804,9 @@ prune_collect_volumes() {
     for cid in "${PRUNE_C_IDS[@]}"; do
         while IFS= read -r vname; do
             [[ -n "$vname" ]] || continue
+            if prune_is_cert_volume "$vname"; then
+                continue
+            fi
             if [[ "$seen" == *" $vname "* ]]; then
                 continue
             fi
@@ -1982,6 +1999,9 @@ prune_build_plan() {
         for cid in "${PRUNE_RM_C_IDS[@]}"; do
             while IFS= read -r vname; do
                 [[ -n "$vname" ]] || continue
+                if prune_is_cert_volume "$vname"; then
+                    continue
+                fi
                 queued=false
                 for existing in "${PRUNE_RM_V_NAMES[@]}"; do
                     if [[ "$existing" == "$vname" ]]; then

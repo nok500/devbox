@@ -8,6 +8,8 @@
 //! - only stopped devbox-managed containers are offered;
 //! - volumes are offered only when no container outside the stopped set
 //!   references them (bind mounts are user data and never offered);
+//! - certificate volumes (`devbox-certs-*`) are never offered or swept: they
+//!   outlive their containers on purpose;
 //! - images are only `vsc-*` devcontainer build tags; an image whose ID is
 //!   still referenced by a kept container is offered as untag-only, and an
 //!   in-use ID with fewer than two tags is not offered at all;
@@ -21,6 +23,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::docker::{self, Container};
+
+/// Volumes holding one Tailscale name's HTTPS certificates, kept across
+/// container removal (`CERT_VOLUME_PREFIX` in `bin/devbox`).
+const CERT_VOLUME_PREFIX: &str = "devbox-certs-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -198,7 +204,8 @@ pub fn collect() -> Result<Vec<Item>, String> {
     let mut items: Vec<Item> = Vec::new();
     let mut volume_mounts: Vec<(String, Vec<String>)> = Vec::new();
     for c in &stopped {
-        let (image_id, mounts) = docker::inspect_container(&c.id).unwrap_or_default();
+        let (image_id, mut mounts) = docker::inspect_container(&c.id).unwrap_or_default();
+        mounts.retain(|v| !v.starts_with(CERT_VOLUME_PREFIX));
         items.push(Item {
             id: c.id.clone(),
             name: c.name.clone(),

@@ -223,6 +223,14 @@ devbox rm devbox-my-project               # Stop and delete the container
 devbox prune                              # Interactive menu: remove leftovers
 ```
 
+**HTTPS certificates outlive the container.** Each Tailscale name keeps its
+certificates in a Docker volume, `devbox-certs-<name>`. A new certificate can take
+several minutes, during which the devbox is on your tailnet but unreachable over
+HTTPS, and Let's Encrypt issues only 5 per name every 7 days. `devbox rm`, `--rebuild` and
+`devbox prune` all keep the volume. It holds the certificate's private key; delete
+it with `docker volume rm devbox-certs-<name>`. Images built before this need
+rebuilding (`devbox build`) or pulling (`devbox up --pull`) to use it.
+
 ### Interactive TUI (`devbox` / `devbox tui`)
 
 Running `devbox` with no arguments in an interactive terminal opens a ratatui

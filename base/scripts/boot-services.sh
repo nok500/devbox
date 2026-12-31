@@ -159,6 +159,27 @@ fi
 
 STATE_DIR="${REX_STATE_DIR:-$HOME/.local/state/rex}"
 
+# Keep the node's HTTPS certificates in the volume `devbox up` mounts, so a
+# recreated container reuses them instead of requesting new ones (Let's Encrypt
+# issues only 5 per name per week). Rex's other state stays in the container.
+link_cert_volume() {
+    local volume="/var/lib/devbox/rex-certs"
+    local certs="${STATE_DIR}/tsnet/node/certs"
+    [[ -d "$volume" ]] || return 0
+    if [[ -e "$certs" || -L "$certs" ]]; then
+        return 0
+    fi
+    # Docker creates the volume's directory owned by root.
+    if ! sudo -n chown -R "$(id -u):$(id -g)" "$volume" || ! chmod 0700 "$volume"; then
+        warn "Cannot write to ${volume}; HTTPS certificates will not outlive this container."
+        return 0
+    fi
+    (umask 077 && mkdir -p "${certs%/*}")
+    ln -s "$volume" "$certs"
+    log "Keeping HTTPS certificates in the devbox's certificate volume."
+}
+link_cert_volume
+
 # Determine a readable Tailscale node hostname
 if [[ -n "${REX_TAILSCALE_HOSTNAME:-}" ]]; then
     TS_HOSTNAME="$(sanitize_hostname "$REX_TAILSCALE_HOSTNAME")"
